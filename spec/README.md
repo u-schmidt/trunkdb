@@ -227,3 +227,4 @@ say what changed, and DESIGN.md says what is true now.
 210. [A group field cut to a unit (`trunc.rs`, `aggregate.rs`, `query_text.rs`)](210-a-group-field-cut-to-a-unit.md)
 211. [Groups by a cut, measured (`bench/`)](211-groups-by-a-cut-measured.md)
 212. [Groups by a cut, from index entries (`collection/count.rs`, `trunc.rs`, `aggregate.rs`)](212-groups-by-a-cut-from-index-entries.md)
+213. [An OR of many values, checked as a set (`query.rs`, `values.rs`)](213-an-or-of-many-values-checked-as-a-set.md)

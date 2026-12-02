@@ -1008,3 +1008,58 @@ fn a_wait_with_a_timeout_tells_an_end_from_nothing_yet() {
     assert!(steady.try_recv().is_none());
     assert!(steady.has_ended());
 }
+
+/// SPEC §213.5: a commit of more changes than are checked together, in
+/// two collections, an `in` of many values: each query is shown its own
+/// in the commit's order, and a panic past the first few hundred ends
+/// that query after what came before it.
+#[test]
+fn a_commit_of_many_changes_is_checked_in_order() {
+    let (_dir, db) = open();
+    let vans = vans(&db);
+    let trucks = db.collection::<Document>("trucks");
+    let zones: Vec<String> = (0..700).step_by(3).map(|i| format!("z{i}")).collect();
+    let live = vans
+        .watch(Filter::new().is_in("zone", zones.iter().cloned()))
+        .unwrap();
+    let of_trucks = trucks.watch(in_depot()).unwrap();
+    let fragile = Filter::new().and(Condition::custom(["name"], |doc| {
+        if doc.get("name").and_then(Document::as_str) == Some("v600") {
+            panic!("the 601st");
+        }
+        true
+    }));
+    let doomed = vans.watch(fragile).unwrap();
+
+    let mut batch = db.batch();
+    let (mut want, mut want_trucks, mut before_panic) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..700 {
+        let zone = format!("z{i}");
+        let id = batch.insert(&vans, van(&format!("v{i}"), &zone)).unwrap();
+        if i % 3 == 0 {
+            want.push(ev("entered", id, Some(&zone)));
+        }
+        if i < 600 {
+            before_panic.push(ev("entered", id, Some(&zone)));
+        }
+        if i % 100 == 0 {
+            let t = batch
+                .insert(&trucks, van(&format!("t{i}"), "depot"))
+                .unwrap();
+            want_trucks.push(ev("entered", t, Some("depot")));
+        }
+    }
+    batch.commit().unwrap();
+    assert_eq!(waiting(&live), want);
+    assert_eq!(waiting(&of_trucks), want_trucks);
+    let mut seen = Vec::new();
+    loop {
+        match doomed.try_recv() {
+            Some(Ok(event)) => seen.push(short(event)),
+            Some(Err(Error::ClosurePanicked { .. })) => break,
+            other => panic!("not an event or ClosurePanicked: {other:?}"),
+        }
+    }
+    assert_eq!(seen, before_panic);
+    assert!(doomed.try_recv().is_none(), "ended");
+}

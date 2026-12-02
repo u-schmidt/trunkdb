@@ -14,7 +14,9 @@ pub use crate::query_text::{BindError, Params, ParseFilterError, ParseParamsErro
 use crate::select::Selection;
 pub use crate::trunc::Trunc;
 pub use crate::update::{ParseUpdateError, Update};
-use crate::values::{any_matches, fold_case, holds, is_whole, sort_order, value_matches};
+use crate::values::{
+    Plain, any_matches, fold_case, holds, is_whole, plain, sort_order, value_matches,
+};
 use std::sync::Arc;
 
 /// How far from the clock's time a `Condition::AgainstNow` compares
@@ -2941,6 +2943,14 @@ enum OnBytes<'f> {
     },
     All(Vec<OnBytes<'f>>),
     Any(Vec<OnBytes<'f>>),
+    /// An OR of `IN_SET_FROM` or more `Eq`s on the key's part `at`, as a
+    /// set of their values' encodings (SPEC §213.4).
+    KeyIn {
+        at: usize,
+        keys: std::collections::HashSet<Vec<u8>>,
+    },
+    /// The same on the id at the key's end: the ids among the values.
+    IdIn(std::collections::HashSet<DocId>),
     Not(Box<OnBytes<'f>>),
 }
 
@@ -2968,7 +2978,10 @@ impl<'f> EntryMatcher<'f> {
                     }
                 }
                 Condition::All(cs) => OnBytes::All(all(cs)?),
-                Condition::Any(cs) => OnBytes::Any(all(cs)?),
+                Condition::Any(cs) => match in_on_bytes(cs, fields) {
+                    Some(set) => set,
+                    None => OnBytes::Any(all(cs)?),
+                },
                 Condition::Not(c) => OnBytes::Not(Box::new(of(c, fields)?)),
                 // The regex needs the whole string (SPEC §169.3).
                 #[cfg(feature = "regex")]
@@ -3070,9 +3083,57 @@ impl OnBytes<'_> {
                 }
                 (!undecided).then_some(false)
             }
+            // As the `Eq`s would decide, one by one (SPEC §213.4): one
+            // whose encoding the part's bytes are holds, unless the key
+            // holds only part of the value; any other doesn't.
+            OnBytes::KeyIn { at, keys } => {
+                let part = entry.parts[*at];
+                if part.is_empty() {
+                    return None;
+                }
+                if !keys.contains(part) || key::is_other(part) {
+                    return Some(false);
+                }
+                key::part_is_exact(part, entry.fields).then_some(true)
+            }
+            OnBytes::IdIn(ids) => Some(ids.contains(&key::doc_id(entry.key))),
             OnBytes::Not(c) => c.matches(entry).map(|m| !m),
         }
     }
+}
+
+/// An OR of `IN_SET_FROM` or more `Eq`s, all on one field of the index
+/// (`fields`) or all on the id, each value a scalar, as one `OnBytes`
+/// set (SPEC §213.4). `None` for anything else, checked branch by branch.
+fn in_on_bytes<'f>(branches: &'f [Condition], fields: &[String]) -> Option<OnBytes<'f>> {
+    if branches.len() < IN_SET_FROM {
+        return None;
+    }
+    let Some(Condition::Compare { field, .. }) = branches.first() else {
+        return None;
+    };
+    let values = (branches.iter())
+        .map(|branch| match branch {
+            Condition::Compare {
+                field: f,
+                op: Op::Eq,
+                value,
+            } if f == field && !is_whole(value) => Some(value),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if field == ID_FIELD {
+        // A value that isn't an id orders against none (`ord` is `None`).
+        return Some(OnBytes::IdIn(
+            values.into_iter().filter_map(Document::as_id).collect(),
+        ));
+    }
+    let at = fields.iter().position(|f| f == field)?;
+    // A value with no key equals no key's part.
+    let keys = (values.into_iter())
+        .filter_map(|value| key::encode_for(value, fields.len()))
+        .collect();
+    Some(OnBytes::KeyIn { at, keys })
 }
 
 /// Every one of `all` holds, three-valued: a false one decides, else an
@@ -3275,6 +3336,14 @@ pub(crate) enum Matcher<'f> {
     },
     All(Vec<Matcher<'f>>),
     Any(Vec<Matcher<'f>>),
+    /// An OR of `IN_SET_FROM` or more `Eq`s on one path, as a set of
+    /// their values (SPEC §213): one lookup, not one check a branch.
+    /// `lengths`: those of its strings and binary values, in bytes.
+    In {
+        path: Path<'f>,
+        values: std::collections::HashSet<Plain<'f>>,
+        lengths: std::collections::HashSet<usize>,
+    },
     Not(Box<Matcher<'f>>),
     /// `names`: `Custom::names`, the fields the closure gets.
     Custom {
@@ -3325,9 +3394,20 @@ impl<'f> Matcher<'f> {
             Condition::All(conditions) => {
                 Matcher::All(conditions.iter().map(Matcher::of).collect())
             }
-            Condition::Any(conditions) => {
-                Matcher::Any(conditions.iter().map(Matcher::of).collect())
-            }
+            Condition::Any(conditions) => match in_set(conditions) {
+                Some((field, values)) => Matcher::In {
+                    path: Path::new(field),
+                    lengths: (values.iter())
+                        .filter_map(|value| match value {
+                            Plain::String(s) => Some(s.len()),
+                            Plain::Binary(b) => Some(b.len()),
+                            _ => None,
+                        })
+                        .collect(),
+                    values,
+                },
+                None => Matcher::Any(conditions.iter().map(Matcher::of).collect()),
+            },
             Condition::Not(condition) => Matcher::Not(Box::new(Matcher::of(condition))),
             Condition::Custom(custom) => Matcher::Custom {
                 custom,
@@ -3420,10 +3500,57 @@ impl<'f> Matcher<'f> {
                 }
                 false
             }
+            // As the `Eq`s would decide, one by one: a value `plain` has
+            // no form for equals none of them (SPEC §213.2).
+            // A string or binary value of a length none of the set's has
+            // isn't hashed (SPEC §213.2): a long one would be read whole,
+            // where comparisons stopped at the first byte that differs.
+            Matcher::In {
+                path,
+                values,
+                lengths,
+            } => {
+                let holds = |v: &Document| match v {
+                    Document::String(s) if !lengths.contains(&s.len()) => false,
+                    Document::Binary(b) if !lengths.contains(&b.len()) => false,
+                    v => plain(v).is_some_and(|v| values.contains(&v)),
+                };
+                match path.is_multi() {
+                    false => holds(path.value_or_null(doc)),
+                    true => path.values(doc).into_iter().any(holds),
+                }
+            }
             Matcher::Not(matcher) => !matcher.matches(doc)?,
             Matcher::Custom { custom, names } => return call(custom, names.as_deref(), doc),
         })
     }
+}
+
+/// How many `Eq`s an OR on one path needs to be checked as a set of
+/// their values (SPEC §213.3); a shorter one is checked branch by branch.
+const IN_SET_FROM: usize = 8;
+
+/// The field and the values of an OR of `IN_SET_FROM` or more `Eq`s, all
+/// on that one field, each value with a `Plain` form (SPEC §213.2) —
+/// what `Condition::is_in` builds. `None` for anything else.
+fn in_set(branches: &[Condition]) -> Option<(&str, std::collections::HashSet<Plain<'_>>)> {
+    if branches.len() < IN_SET_FROM {
+        return None;
+    }
+    let Some(Condition::Compare { field, .. }) = branches.first() else {
+        return None;
+    };
+    let values = (branches.iter())
+        .map(|branch| match branch {
+            Condition::Compare {
+                field: f,
+                op: Op::Eq,
+                value,
+            } if f == field => plain(value),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some((field, values))
 }
 
 /// `custom`'s closure on `doc` cut down to `names` (SPEC §136.1), its
@@ -4692,6 +4819,129 @@ mod tests {
             }
         }
         assert!(decided > asked * 3 / 4, "{decided} of {asked}");
+    }
+
+    /// `branches` as an OR of ORs of fewer than `IN_SET_FROM` each: the
+    /// same OR, checked branch by branch as before SPEC §213.
+    fn in_chunks(branches: &[Condition]) -> Condition {
+        Condition::Any(
+            (branches.chunks(IN_SET_FROM - 1))
+                .map(|chunk| Condition::Any(chunk.to_vec()))
+                .collect(),
+        )
+    }
+
+    /// SPEC §213.2, §213.4: an `in` of many values, checked as a set — on
+    /// documents, and on the bytes of entries of the primary index, of
+    /// one field, a nested one and compound keys — answers what its
+    /// branches answer one by one: equal numbers of either kind, values
+    /// of other kinds, null, NaN, whole values, ids and cut keys.
+    #[test]
+    fn an_in_checked_as_a_set_answers_as_its_branches_did() {
+        let mut rng = crate::testing::XorShift(0x0213_5E70_0213_5E70);
+        let mut values = colliding_values();
+        values.extend([
+            Document::Float(-1.0),
+            Document::Float(-1.5),
+            Document::Float(1e300),
+            Document::Date(crate::Date::from_ymd(2026, 12, 2).unwrap()),
+            Document::Time(crate::Time::from_hms(12, 0, 0).unwrap()),
+        ]);
+        // Half the lists of values a set holds: not null, NaN, a float
+        // with a fraction, nor an array or object.
+        let plain_values: Vec<Document> = (values.iter())
+            .filter(|v| crate::values::plain(v).is_some())
+            .cloned()
+            .collect();
+        let indexes: [&[&str]; 5] = [&[], &["a"], &["o.p"], &["a", "b"], &["a", "o.p", "c"]];
+        let (mut sets, mut on_bytes_sets, mut held, mut checked) = (0, 0, 0, 0);
+        for fields in indexes {
+            let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            for _ in 0..600 {
+                let field = match rng.below(fields.len() + 1) {
+                    i if i < fields.len() => fields[i],
+                    _ => ID_FIELD,
+                };
+                let pool = [&values, &plain_values][rng.below(2)];
+                // Now and then one branch on another field, or not an `Eq`.
+                let branches: Vec<Condition> = (0..IN_SET_FROM + rng.below(12))
+                    .map(|_| {
+                        let value = pool[rng.below(pool.len())].clone();
+                        match rng.below(60) {
+                            0 => Condition::eq("z", value),
+                            1 => Condition::gte(field, value),
+                            _ => Condition::eq(field, value),
+                        }
+                    })
+                    .collect();
+                let as_set = Filter::new().and(Condition::Any(branches.clone()));
+                let one_by_one = Filter::new().and(in_chunks(&branches));
+                let (set, before) = (as_set.matcher(), one_by_one.matcher());
+                let Matcher::All(top) = &set else {
+                    unreachable!()
+                };
+                sets += usize::from(matches!(top[..], [Matcher::In { .. }]));
+                let (bytes_set, bytes_before) = (
+                    EntryMatcher::new(&as_set, &names),
+                    EntryMatcher::new(&one_by_one, &names),
+                );
+                on_bytes_sets += usize::from(matches!(
+                    bytes_set.all.as_deref(),
+                    Some([OnBytes::KeyIn { .. } | OnBytes::IdIn(_)])
+                ));
+                for _ in 0..8 {
+                    let at: Vec<Option<Document>> = (0..fields.len())
+                        .map(|_| match rng.below(10) {
+                            0 => None,
+                            _ => Some(values[rng.below(values.len())].clone()),
+                        })
+                        .collect();
+                    let id = match rng.below(3) {
+                        0 => crate::DocId([[1, 2, 7][rng.below(3)]; 16]),
+                        _ => crate::DocId([9; 16]),
+                    };
+                    let (doc, key) = entry_of(fields, &at, id);
+                    let expected = before.matches(&doc).ok();
+                    assert_eq!(set.matches(&doc).ok(), expected, "{as_set:?} on {doc}");
+                    held += usize::from(expected == Some(true));
+                    checked += 1;
+                    if let Some(key) = key {
+                        assert_eq!(
+                            bytes_set.matches(&key),
+                            bytes_before.matches(&key),
+                            "{as_set:?} on {doc}"
+                        );
+                    }
+                }
+                // On a path with `[*]`, over the elements of an array.
+                let multi: Vec<Condition> = (branches.iter())
+                    .map(|branch| match branch {
+                        Condition::Compare { op, value, .. } => {
+                            Condition::compare("m[*]", op.clone(), value.clone())
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                let (multi_set, multi_before) = (Condition::Any(multi.clone()), in_chunks(&multi));
+                let (set, before) = (Matcher::of(&multi_set), Matcher::of(&multi_before));
+                for _ in 0..4 {
+                    let elements = (0..rng.below(4))
+                        .map(|_| values[rng.below(values.len())].clone())
+                        .collect();
+                    let doc = doc(&[("m", Document::Array(elements))]);
+                    assert_eq!(set.matches(&doc).ok(), before.matches(&doc).ok());
+                }
+            }
+        }
+        // Mostly checked as sets, and both answers plenty of times.
+        assert!(
+            sets > 3000 / 4 && on_bytes_sets > 3000 / 3,
+            "{sets}, {on_bytes_sets}"
+        );
+        assert!(
+            held > checked / 20 && held < checked * 19 / 20,
+            "{held} of {checked}"
+        );
     }
 
     /// SPEC §104.4: for a filter that accepts one interval of keys, every
