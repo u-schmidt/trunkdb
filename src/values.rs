@@ -160,6 +160,45 @@ pub(crate) fn compare(a: &Document, b: &Document) -> Option<std::cmp::Ordering> 
     }
 }
 
+/// A value as an `eq` sees it, in a form that hashes (SPEC §213): two
+/// values `equal` finds equal have the same `Plain`, two it doesn't have
+/// different ones. A float with a whole value an `i64` holds is that
+/// `Int`, as `canonical` makes it.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum Plain<'a> {
+    Bool(bool),
+    Int(i64),
+    String(&'a str),
+    Binary(&'a [u8]),
+    Id(crate::DocId),
+    DateTime(crate::DateTime),
+    Date(crate::Date),
+    Time(crate::Time),
+}
+
+/// `value` as a `Plain` — `None` for one that an `eq` with any `Plain`
+/// value never matches: null (missing too), a float with a fractional
+/// part or NaN, an array or an object.
+pub(crate) fn plain(value: &Document) -> Option<Plain<'_>> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    Some(match value {
+        Document::Bool(b) => Plain::Bool(*b),
+        Document::Int(i) => Plain::Int(*i),
+        Document::Float(f) if f.fract() == 0.0 && *f >= -TWO_POW_63 && *f < TWO_POW_63 => {
+            Plain::Int(*f as i64)
+        }
+        Document::String(s) => Plain::String(s),
+        Document::Binary(b) => Plain::Binary(b),
+        Document::Id(id) => Plain::Id(*id),
+        Document::DateTime(t) => Plain::DateTime(*t),
+        Document::Date(d) => Plain::Date(*d),
+        Document::Time(t) => Plain::Time(*t),
+        Document::Null | Document::Float(_) | Document::Array(_) | Document::Object(_) => {
+            return None;
+        }
+    })
+}
+
 /// `i` against `f` by exact value — not `i as f64`, which rounds beyond
 /// 2^53: `2^53 + 1` would equal the float `2^53` and yet be greater than
 /// the int `2^53`, and a sort can't be consistent on top of that. `None`
