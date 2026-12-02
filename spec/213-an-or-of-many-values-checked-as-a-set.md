@@ -53,6 +53,12 @@ a float with a fraction or NaN, an array or an object:
   what the branches answer: a null or missing field equals no value
   with a form, a fraction or NaN no whole number nor anything else, an
   array or object no scalar, values of different kinds never (§34.1).
+- **A string or binary value is measured before it is hashed:** the
+  set keeps the lengths, in bytes, of its strings and binary values,
+  and one of a length none has matches none, unhashed. A hash reads
+  every byte, where the comparisons stopped at the first that differed:
+  without it, eight short strings against a field holding a megabyte of
+  text would read the megabyte for each document.
 
 ## 213.3 How many
 8: below it an OR is checked branch by branch, as before, so small ORs,
@@ -80,7 +86,18 @@ array or object value, which an `Eq` on bytes can't decide either
 For an id, the key's id in the set or not. An `in` with an array or
 object, or with any other branch, stays branch by branch.
 
-## 213.5 Rejected
+## 213.5 A live query's changes
+A live query checks each document a commit writes against its filter
+(§138.2), and made its matcher for each one, so a set would be built
+again for every document. Now a commit's changes are read a few hundred
+at a time (`CHECKED_TOGETHER`, 256), and each live query of their
+collections makes its matcher once for those it is shown, in the
+commit's order, as before: what it reports, and where a panic or a
+document that can't be read ends it, are the same. No more than 256
+documents are held at once. A query beside a writer, which reads again
+(§195), makes one for all it found changed.
+
+## 213.6 Rejected
 - **Skipping the check for candidates the lookup settled:** a `ById`
   candidate is a document whose id is in the list, so the OR of ids
   holds for it, and only the filter's other conditions need checking.
@@ -97,7 +114,7 @@ object, or with any other branch, stays branch by branch.
 - **A set for any OR of `Eq`s, on several paths:** a set per path, the
   rest branch by branch. Nothing asked for it; `is_in` builds one path.
 
-## 213.6 Measured
+## 213.7 Measured
 `cargo run --release --bin many_ids` (new, in `bench/`): 10,000
 documents of four fields and 200 bytes of text, an index on `from`
 (two documents a value), Apple M1 Pro, 2026-12-02, each the mean of
@@ -126,7 +143,7 @@ median of three runs.
   347, here; 2.2 s against 348 ms in the report, on bigger documents):
   the second, linear check of every read document. Now the same.
 
-## 213.7 Tests
+## 213.8 Tests
 - `an_in_checked_as_a_set_answers_as_its_branches_did` (unit, `query.rs`):
   `in` lists of 8 to 19 values from §104's colliding values (equal
   numbers of either kind, numbers past 2^53, cut strings and binary,
@@ -137,6 +154,12 @@ median of three runs.
   path with `[*]`: the set answers exactly what the same OR, split into
   ORs of 7, answers branch by branch, three-valued on keys. Most lists
   made sets, and both answers came often.
+- `a_commit_of_many_changes_is_checked_in_order` (`tests/live.rs`):
+  one commit of 700 vans and 7 trucks, more than one batch checked
+  together; a live query with an `in` of 234 zones reports what entered,
+  in order, the trucks' query its own, and one whose custom condition
+  panics at the 601st reports the 600 before it, then the error, then
+  nothing.
 - The whole suite, unchanged, as before.
 - `tests/many_ids.rs`: whole finds — every id, a third of them with two
   that don't exist, ids twice; values of an indexed field, a multikey
@@ -145,8 +168,9 @@ median of three runs.
   the same as the OR split into ORs of 7 and scanned; an OR of ids
   still `ById`, each document read and matched once; an aggregate.
 
-## 213.8 Mutations
-Twelve by hand (a scratchpad script, each run against both tests); 11
+## 213.9 Mutations
+Twenty by hand (scratchpad scripts, each run against the unit test,
+`tests/many_ids.rs`, `tests/live.rs` and `tests/live_beside.rs`); 18
 caught:
 - no OR ever made a set (`IN_SET_FROM` out of reach): the unit test's
   count of sets.
@@ -157,6 +181,15 @@ caught:
   set made with a branch on another field, or not an `Eq`, on documents
   and on keys; `KeyIn` a match for a cut key; `IdIn` a match for any id:
   the unit test.
+- a string's length in characters, not bytes; a binary value's off by
+  one; no lengths kept: the unit test (`"Straße"`, binary values of 0, 1,
+  2 and 2,001 bytes), and the other tests.
+- a commit's changes shown to a live query in reverse, only its first
+  256, a query shown none of its collection's, one going on after it
+  ended: `tests/live.rs`.
 - **Missed, and equivalent:** `KeyIn` answering no match for an empty
   key part, where it answers undecided as `compare_part` does. Every
   part of a key begins with its tag, so none is empty.
+- **Missed:** a live query going on after a document of its commit
+  couldn't be read. No test makes a document unreadable inside a commit,
+  before §213.5 or since.

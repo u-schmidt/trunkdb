@@ -15,7 +15,7 @@ use crate::DateTime;
 use crate::database::Reading;
 use crate::document::{DocId, Document, encode_document};
 use crate::explain::Trace;
-use crate::query::{Edge, Filter, Panicked, SortOrder, value_or_null};
+use crate::query::{Edge, Filter, Matcher, Panicked, SortOrder, value_or_null};
 use crate::select::Selection;
 use crate::values::{canonical, sort_order};
 use std::cmp::Ordering;
@@ -753,8 +753,10 @@ impl Watcher {
                 return false;
             }
         };
+        let filter = self.current().clone();
+        let matcher = filter.matcher();
         for (id, now) in &reread.changed {
-            match self.changed(*id, now.as_ref()) {
+            match self.changed(*id, now.as_ref(), &matcher) {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(panicked) => {
@@ -767,10 +769,50 @@ impl Watcher {
         self.settle(at, reread.list)
     }
 
+    /// Changes of a commit to its collection, in order: `changed` for
+    /// each, its filter's matcher made once for them all (SPEC §213.5).
+    /// `false` once it has ended.
+    fn take<'s>(&mut self, steps: impl Iterator<Item = &'s Step>) -> bool {
+        // A clone, so the matcher borrows it, not the watcher.
+        let filter = self.current().clone();
+        let matcher = filter.matcher();
+        for step in steps {
+            let going_on = match step {
+                Step::Written(id, now) => match self.changed(*id, now.as_ref(), &matcher) {
+                    Ok(going_on) => going_on,
+                    Err(panicked) => {
+                        // Its set can't be trusted from here: it ends, the
+                        // commit stands, and the others go on (§136.2).
+                        let _ = self.sender.send(Err(panicked.into()));
+                        false
+                    }
+                },
+                Step::Dropped => self.dropped(),
+                // A document that can't be read leaves it unsure what
+                // matches: it ends.
+                Step::Unreadable(kind, message) => {
+                    let error = std::io::Error::new(*kind, message.clone());
+                    let _ = self.sender.send(Err(crate::Error::Io(error)));
+                    false
+                }
+            };
+            if !going_on {
+                return false;
+            }
+        }
+        true
+    }
+
     /// One change of a commit to its collection, `now` the document as
-    /// the commit left it. `false` once it has ended. A sorted one only
-    /// takes note, and `settle` reports.
-    fn changed(&mut self, id: DocId, now: Option<&Document>) -> Result<bool, Panicked> {
+    /// the commit left it, checked by `matcher`, its filter's. `false`
+    /// once it has ended. A sorted one only takes note, and `settle`
+    /// reports.
+    fn changed(
+        &mut self,
+        id: DocId,
+        now: Option<&Document>,
+        matcher: &Matcher<'_>,
+    ) -> Result<bool, Panicked> {
         let matching = match &mut self.kept {
             Kept::Matching(matching) => matching,
             Kept::Window(window) => {
@@ -779,9 +821,8 @@ impl Watcher {
             }
         };
         let was = matching.contains(&id);
-        let filter = self.resolved.as_ref().unwrap_or(&self.filter);
         let is = match now {
-            Some(doc) => filter.matcher().matches(doc)?,
+            Some(doc) => matcher.matches(doc)?,
             None => false,
         };
         let live = match (was, is) {
@@ -1024,6 +1065,21 @@ fn read_again(
     Ok(members)
 }
 
+/// How many of a commit's changes `check` reads before it shows them to
+/// the watchers: each makes its filter's matcher once for so many (SPEC
+/// §213.5), and no more documents than that are held.
+const CHECKED_TOGETHER: usize = 256;
+
+/// A change of a commit, as a watcher of its collection is shown it.
+enum Step {
+    /// A document written, as the commit left it; `None` if deleted.
+    Written(DocId, Option<Document>),
+    /// Its collection dropped.
+    Dropped,
+    /// A document that couldn't be read: the error's kind and message.
+    Unreadable(std::io::ErrorKind, String),
+}
+
 /// Checks every watcher against a commit's `changes`, `at` the state the
 /// commit left (SPEC §138.2), and drops those that have ended. A commit
 /// names each document once; one in a watched collection is read once,
@@ -1042,54 +1098,46 @@ pub(crate) fn check(
     if let Some(now) = now {
         watchers.iter_mut().for_each(|w| w.moved_to(now));
     }
-    for change in changes {
-        let collection = change.collection();
-        if !watchers.iter().any(|w| w.collection == collection) {
-            continue;
+    // A few hundred changes read, then shown to each watcher of their
+    // collections in order, its matcher made once for them (SPEC §213.5).
+    for changes in changes.chunks(CHECKED_TOGETHER) {
+        let mut steps: Vec<(&str, Step)> = Vec::new();
+        for change in changes {
+            let collection = change.collection();
+            if !watchers.iter().any(|w| w.collection == collection) {
+                continue;
+            }
+            let Some(id) = change.id() else {
+                steps.push((collection, Step::Dropped));
+                continue;
+            };
+            let step = match change {
+                Change::Deleted { .. } => Step::Written(id, None),
+                _ => match crate::collection::document_at(at, collection, &id) {
+                    Ok(doc) => Step::Written(id, doc),
+                    // `Error` isn't `Clone`: each watcher gets an I/O
+                    // error of the same kind and message.
+                    Err(e) => Step::Unreadable(
+                        match &e {
+                            crate::Error::Io(io) => io.kind(),
+                            _ => std::io::ErrorKind::InvalidData,
+                        },
+                        e.to_string(),
+                    ),
+                },
+            };
+            steps.push((collection, step));
         }
-        let Some(id) = change.id() else {
-            watchers.retain_mut(|w| w.collection != collection || w.dropped());
-            continue;
-        };
-        let now = match change {
-            Change::Deleted { .. } => None,
-            _ => match crate::collection::document_at(at, collection, &id) {
-                Ok(doc) => doc,
-                Err(e) => {
-                    // A document that can't be read leaves each watcher
-                    // of its collection unsure what matches: they end.
-                    // `Error` isn't `Clone`: each gets an I/O error of
-                    // the same kind and message.
-                    let kind = match &e {
-                        crate::Error::Io(io) => io.kind(),
-                        _ => std::io::ErrorKind::InvalidData,
-                    };
-                    let message = e.to_string();
-                    watchers.retain(|w| {
-                        if w.collection != collection {
-                            return true;
-                        }
-                        let error = std::io::Error::new(kind, message.clone());
-                        let _ = w.sender.send(Err(crate::Error::Io(error)));
-                        false
-                    });
-                    continue;
-                }
-            },
-        };
         watchers.retain_mut(|w| {
-            if w.collection != collection {
-                return true;
+            if !steps.iter().any(|(c, _)| *c == w.collection) {
+                return true; // nothing of its collection: no matcher made
             }
-            match w.changed(id, now.as_ref()) {
-                Ok(going_on) => going_on,
-                Err(panicked) => {
-                    // Its set can't be trusted from here: it ends, the
-                    // commit stands, and the others go on (§136.2).
-                    let _ = w.sender.send(Err(panicked.into()));
-                    false
-                }
-            }
+            let collection = w.collection.clone();
+            w.take(
+                (steps.iter())
+                    .filter(|(c, _)| *c == collection)
+                    .map(|(_, step)| step),
+            )
         });
     }
     // A sorted one reports once it has seen the whole commit (§145.2).

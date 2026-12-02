@@ -3338,9 +3338,11 @@ pub(crate) enum Matcher<'f> {
     Any(Vec<Matcher<'f>>),
     /// An OR of `IN_SET_FROM` or more `Eq`s on one path, as a set of
     /// their values (SPEC §213): one lookup, not one check a branch.
+    /// `lengths`: those of its strings and binary values, in bytes.
     In {
         path: Path<'f>,
         values: std::collections::HashSet<Plain<'f>>,
+        lengths: std::collections::HashSet<usize>,
     },
     Not(Box<Matcher<'f>>),
     /// `names`: `Custom::names`, the fields the closure gets.
@@ -3395,6 +3397,13 @@ impl<'f> Matcher<'f> {
             Condition::Any(conditions) => match in_set(conditions) {
                 Some((field, values)) => Matcher::In {
                     path: Path::new(field),
+                    lengths: (values.iter())
+                        .filter_map(|value| match value {
+                            Plain::String(s) => Some(s.len()),
+                            Plain::Binary(b) => Some(b.len()),
+                            _ => None,
+                        })
+                        .collect(),
                     values,
                 },
                 None => Matcher::Any(conditions.iter().map(Matcher::of).collect()),
@@ -3493,8 +3502,19 @@ impl<'f> Matcher<'f> {
             }
             // As the `Eq`s would decide, one by one: a value `plain` has
             // no form for equals none of them (SPEC §213.2).
-            Matcher::In { path, values } => {
-                let holds = |v: &Document| plain(v).is_some_and(|v| values.contains(&v));
+            // A string or binary value of a length none of the set's has
+            // isn't hashed (SPEC §213.2): a long one would be read whole,
+            // where comparisons stopped at the first byte that differs.
+            Matcher::In {
+                path,
+                values,
+                lengths,
+            } => {
+                let holds = |v: &Document| match v {
+                    Document::String(s) if !lengths.contains(&s.len()) => false,
+                    Document::Binary(b) if !lengths.contains(&b.len()) => false,
+                    v => plain(v).is_some_and(|v| values.contains(&v)),
+                };
                 match path.is_multi() {
                     false => holds(path.value_or_null(doc)),
                     true => path.values(doc).into_iter().any(holds),
