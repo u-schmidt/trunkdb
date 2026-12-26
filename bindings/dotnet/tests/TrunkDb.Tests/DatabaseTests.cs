@@ -133,6 +133,20 @@ public sealed class DatabaseTests : IDisposable
     }
 
     [Fact]
+    public void A_fold_finds_and_sorts_text_without_case_or_accents()
+    {
+        using var db = Open();
+        var tasks = db.Collection<TaskItem>("tasks");
+        foreach (var title in new[] { "Zelt", "Übung", "erde", "ULM", "ulm" })
+        {
+            tasks.Insert(new TaskItem { Title = title });
+        }
+        Assert.Equal(2ul, tasks.Count("nocase(title) = :t", new { t = "Ulm" }));
+        var sorted = tasks.Find("order by noaccent(title), title limit 4");
+        Assert.Equal(new[] { "erde", "Übung", "ULM", "ulm" }, sorted.Select(t => t.Title));
+    }
+
+    [Fact]
     public void Documents_are_found_counted_and_inserted_many_at_once()
     {
         using var db = Open();

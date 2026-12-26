@@ -14,8 +14,8 @@ use trunkdb::query::{
     Aggregate, Condition, Filter, Kind, Offset, Op, Regex, SortOrder, Trunc, Update,
 };
 use trunkdb::{
-    Change, Database, DocId, Document, Error, IndexOptions, Live, LiveAggregate, LiveQuery,
-    LiveRow, Map, Upserted,
+    Change, Database, DocId, Document, Error, Field, Fold, IndexOptions, Live, LiveAggregate,
+    LiveQuery, LiveRow, Map, Upserted, noaccent, nocase,
 };
 
 /// Steps a program runs at most, and documents it keeps at most.
@@ -148,6 +148,8 @@ pub struct Ran {
     pub custom: u64,
     /// Regex conditions made (SPEC §169).
     pub regexes: u64,
+    /// Paths in a fold (SPEC §214), in conditions and sorts.
+    pub folds: u64,
     /// Comparisons with the clock made (SPEC §203), and live queries and
     /// aggregates made with one (§204).
     pub against_now: u64,
@@ -239,13 +241,26 @@ struct IdOnly {
     id: DocId,
 }
 
+/// A sort key: a path, in a fold if it has one (SPEC §214).
+type Key = (&'static str, Option<Fold>);
+
+/// `path` in `fold`, if any.
+fn field((path, fold): Key) -> Field {
+    match fold {
+        None => path.into(),
+        Some(Fold::Case) => nocase(path),
+        Some(Fold::Accent) => noaccent(path),
+        Some(fold) => unreachable!("a fold the program doesn't make: {fold:?}"),
+    }
+}
+
 /// A query as the program made it. `Filter` keeps its parts to itself
 /// (SPEC §60), and the checks need them: whether it sorts, skips or
 /// limits.
 #[derive(Clone, Debug)]
 struct Query {
     conditions: Vec<Condition>,
-    sort: Vec<(&'static str, SortOrder)>,
+    sort: Vec<(Key, SortOrder)>,
     skip: usize,
     limit: Option<usize>,
     /// The paths selected (SPEC §106); `None`: whole documents.
@@ -263,7 +278,7 @@ impl Query {
     fn matching(&self) -> Filter {
         let mut filter = self.conditions_only();
         for (key, order) in &self.sort {
-            filter = filter.then_by(*key, *order);
+            filter = filter.then_by(field(*key), *order);
         }
         if let Some(paths) = &self.select {
             filter = filter.select(paths.iter().copied());
@@ -303,8 +318,8 @@ impl Query {
     /// which without one isn't defined.
     fn total(mut self) -> Self {
         let picks = self.skip > 0 || self.limit.is_some();
-        if picks && !self.sort.iter().any(|(key, _)| *key == "_id") {
-            self.sort.push(("_id", SortOrder::Asc));
+        if picks && !self.sort.iter().any(|(key, _)| *key == ("_id", None)) {
+            self.sort.push((("_id", None), SortOrder::Asc));
         }
         self
     }
@@ -342,6 +357,9 @@ fn pool() -> Vec<Document> {
         "a\0".into(),
         "ab".into(),
         "Straße".into(),
+        "strasse".into(),
+        "É".into(),
+        "e\u{301}".into(),
         "STRASSE".into(),
         long(340, "1"),
         long(340, "2"),
@@ -399,6 +417,7 @@ fn holds_custom(condition: &Condition) -> bool {
 fn paths(condition: &Condition, into: &mut Vec<String>) {
     match condition {
         Condition::Compare { field, .. }
+        | Condition::Folded { field, .. }
         | Condition::AgainstNow { field, .. }
         | Condition::Exists { field, .. }
         | Condition::IsKind { field, .. }
@@ -858,7 +877,18 @@ impl Run<'_> {
                             _ => self.value_for(path),
                         })
                         .collect();
-                    Condition::is_in(path, values)
+                    // Enough for a set (SPEC §213, §214.6), now and then.
+                    let values = match self.program.one_in(4) {
+                        true => values
+                            .iter()
+                            .cycle()
+                            .take(values.len() * 8)
+                            .cloned()
+                            .collect(),
+                        false => values,
+                    };
+                    let fold = self.fold();
+                    Condition::is_in(field((path, fold)), values)
                 }
                 3 => {
                     let inner = match self.program.one_in(2) {
@@ -873,10 +903,22 @@ impl Run<'_> {
                     let path = PATHS[self.program.below(PATHS.len())];
                     let op = OPS[self.program.below(OPS.len())].clone();
                     let value = self.value_for(path);
-                    Condition::compare(path, op, value)
+                    let fold = self.fold();
+                    Condition::compare(field((path, fold)), op, value)
                 }
             }
         }
+    }
+
+    /// A fold for one path in four (SPEC §214).
+    fn fold(&mut self) -> Option<Fold> {
+        let fold = match self.program.below(8) {
+            0 => Fold::Case,
+            1 => Fold::Accent,
+            _ => return None,
+        };
+        self.ran.folds += 1;
+        Some(fold)
     }
 
     fn query(&mut self) -> Query {
@@ -890,7 +932,7 @@ impl Run<'_> {
             .map(|_| {
                 let key = SORT_KEYS[self.program.below(SORT_KEYS.len())];
                 (
-                    key,
+                    (key, self.fold()),
                     [SortOrder::Asc, SortOrder::Desc][self.program.below(2)],
                 )
             })
@@ -987,13 +1029,16 @@ impl Run<'_> {
         let order = [SortOrder::Asc, SortOrder::Desc][self.program.below(2)];
         let sort = match self.program.below(4) {
             0 => Vec::new(),
-            1 => vec![("_id", order)],
+            1 => vec![(("_id", None), order)],
             2 => fields
                 .iter()
                 .filter(|f| !f.contains("[*]"))
-                .map(|f| (*f, order))
+                .map(|f| ((*f, self.fold()), order))
                 .collect(),
-            _ => vec![(SORT_KEYS[self.program.below(SORT_KEYS.len())], order)],
+            _ => {
+                let key = SORT_KEYS[self.program.below(SORT_KEYS.len())];
+                vec![((key, self.fold()), order)]
+            }
         };
         let n = self.model.len();
         let skip = match self.program.below(3) {
@@ -2018,7 +2063,7 @@ impl Run<'_> {
             let mut filter = query.conditions_only();
             if sorted {
                 for (key, order) in &query.sort {
-                    filter = filter.then_by(*key, *order);
+                    filter = filter.then_by(field(*key), *order);
                 }
                 filter = filter.limit(query.limit);
                 self.ran.live_sorted += 1;

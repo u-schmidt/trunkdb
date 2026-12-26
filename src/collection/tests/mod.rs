@@ -776,6 +776,7 @@ fn ids_stay_paired_through_sort_and_limit() {
 
     let filter = Filter {
         sort: vec![crate::query::Sort {
+            fold: None,
             field: "age".to_string(),
             order: crate::query::SortOrder::Desc,
         }],
@@ -1040,6 +1041,7 @@ fn user(name: &str, age: i64) -> User {
 fn by_age(order: SortOrder) -> Filter {
     Filter {
         sort: vec![Sort {
+            fold: None,
             field: "age".to_string(),
             order,
         }],

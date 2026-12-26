@@ -5,6 +5,7 @@ pub use crate::aggregate::{Aggregate, UnnamedColumn};
 use crate::catalog::IndexMeta;
 use crate::document::{DocId, Document, ID_FIELD};
 pub use crate::explain::{Alternative, EntryCount, ExecutionStats, Explained, IndexRead, SortWork};
+use crate::fold::{Field, Fold};
 use crate::index::{KeyRange, key};
 use crate::map::Map;
 use crate::path::Path;
@@ -14,9 +15,8 @@ pub use crate::query_text::{BindError, Params, ParseFilterError, ParseParamsErro
 use crate::select::Selection;
 pub use crate::trunc::Trunc;
 pub use crate::update::{ParseUpdateError, Update};
-use crate::values::{
-    Plain, any_matches, fold_case, holds, is_whole, plain, sort_order, value_matches,
-};
+use crate::values::{Plain, any_matches, holds, is_whole, plain, sort_order, value_matches};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// How far from the clock's time a `Condition::AgainstNow` compares
@@ -225,6 +225,21 @@ pub enum Condition {
         /// What it's compared to.
         value: Document,
     },
+    /// `field op value` with both looked at through a fold (SPEC §214):
+    /// `nocase(name) = "ada"`, built by the comparisons given a
+    /// `trunkdb::nocase` or `noaccent` field. Strings only: any other
+    /// value compares as without it.
+    #[non_exhaustive]
+    Folded {
+        /// The field, a path (SPEC §31).
+        field: String,
+        /// What is left out of account.
+        fold: Fold,
+        /// How it compares.
+        op: Op,
+        /// What it's compared to, as given, not folded.
+        value: Document,
+    },
     /// `field op now`, the time moved by `offset` (SPEC §203): built by
     /// `Condition::older_than`, `newer_than` and `against_now`, and read
     /// from `last_seen < now - 10m`. The clock is read once per read, and
@@ -430,8 +445,8 @@ impl Ranking<'_> {
         let Some(key) = key.filter(|key| !key.is_nan()) else {
             return Ok(None);
         };
-        let then = (self.paths.iter())
-            .map(|path| path.value_or_null(doc).clone())
+        let then = (self.then.iter().zip(&self.paths))
+            .map(|(key, path)| key.value(path, doc).into_owned())
             .collect();
         Ok(Some(Rank { key, then }))
     }
@@ -521,18 +536,29 @@ impl From<Panicked> for crate::Error {
 /// §36.2). Values convert as in `Filter`'s builder. `|`, `&` and `!`
 /// combine them: `Condition::eq("a", 1) | !Condition::eq("b", 2)`.
 impl Condition {
-    /// `field op value`.
-    pub fn compare(field: impl Into<String>, op: Op, value: impl Into<Document>) -> Self {
-        Condition::Compare {
-            field: field.into(),
-            op,
-            value: value.into(),
+    /// `field op value`. Here and in the comparisons below, `field` is a
+    /// path, or one in a fold, `nocase("name")` or `noaccent("name")`
+    /// (SPEC §214).
+    pub fn compare(field: impl Into<Field>, op: Op, value: impl Into<Document>) -> Self {
+        let (Field { path, fold }, value) = (field.into(), value.into());
+        match fold {
+            None => Condition::Compare {
+                field: path,
+                op,
+                value,
+            },
+            Some(fold) => Condition::Folded {
+                field: path,
+                fold,
+                op,
+                value,
+            },
         }
     }
 
     /// `field == value`. Against null, also true for a missing field
     /// (SPEC §32).
-    pub fn eq(field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn eq(field: impl Into<Field>, value: impl Into<Document>) -> Self {
         Self::compare(field, Op::Eq, value)
     }
 
@@ -545,41 +571,41 @@ impl Condition {
 
     /// `field != value` — true for a null or missing field unless `value`
     /// is null (SPEC §32).
-    pub fn ne(field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn ne(field: impl Into<Field>, value: impl Into<Document>) -> Self {
         Self::compare(field, Op::Ne, value)
     }
 
     /// `field < value`, between values of one kind that have an order
     /// (SPEC §34.1): never for arrays, objects or NaN. Binary by its
     /// bytes (SPEC §166).
-    pub fn lt(field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn lt(field: impl Into<Field>, value: impl Into<Document>) -> Self {
         Self::compare(field, Op::Lt, value)
     }
 
     /// `field <= value`, as `lt`.
-    pub fn lte(field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn lte(field: impl Into<Field>, value: impl Into<Document>) -> Self {
         Self::compare(field, Op::Lte, value)
     }
 
     /// `field > value`, as `lt`.
-    pub fn gt(field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn gt(field: impl Into<Field>, value: impl Into<Document>) -> Self {
         Self::compare(field, Op::Gt, value)
     }
 
     /// `field >= value`, as `lt`.
-    pub fn gte(field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn gte(field: impl Into<Field>, value: impl Into<Document>) -> Self {
         Self::compare(field, Op::Gte, value)
     }
 
     /// The field is a string containing `needle`, ignoring case (see
     /// `Op::Contains`).
-    pub fn contains(field: impl Into<String>, needle: impl Into<String>) -> Self {
+    pub fn contains(field: impl Into<Field>, needle: impl Into<String>) -> Self {
         Self::compare(field, Op::Contains, needle.into())
     }
 
     /// The field is a string beginning with `prefix`, case counting (see
     /// `Op::StartsWith`).
-    pub fn starts_with(field: impl Into<String>, prefix: impl Into<String>) -> Self {
+    pub fn starts_with(field: impl Into<Field>, prefix: impl Into<String>) -> Self {
         Self::compare(field, Op::StartsWith, prefix.into())
     }
 
@@ -716,7 +742,7 @@ impl Condition {
     /// # let _ = waiting;
     /// ```
     pub fn is_in<V: Into<Document>>(
-        field: impl Into<String>,
+        field: impl Into<Field>,
         values: impl IntoIterator<Item = V>,
     ) -> Self {
         let field = field.into();
@@ -874,14 +900,32 @@ pub enum SortOrder {
 #[derive(Debug, Clone)]
 pub(crate) struct Sort {
     pub(crate) field: String,
+    /// What the order leaves out of account in a string (SPEC §214).
+    pub(crate) fold: Option<Fold>,
     pub(crate) order: SortOrder,
 }
 
 impl Sort {
+    /// `doc`'s value at `path`, this key's, as it sorts: folded, where
+    /// the key has a fold.
+    fn value<'a>(&self, path: &Path, doc: &'a Document) -> Cow<'a, Document> {
+        let value = path.value_or_null(doc);
+        match self.fold {
+            None => Cow::Borrowed(value),
+            Some(fold) => fold.value(value),
+        }
+    }
+
+    /// `value`, its path parsed for this one document.
+    pub(crate) fn value_in(&self, doc: &Document) -> Document {
+        self.value(&Path::new(&self.field), doc).into_owned()
+    }
+
     #[cfg(test)]
     pub(crate) fn asc(field: impl Into<String>) -> Self {
         Sort {
             field: field.into(),
+            fold: None,
             order: SortOrder::Asc,
         }
     }
@@ -890,6 +934,7 @@ impl Sort {
     pub(crate) fn desc(field: impl Into<String>) -> Self {
         Sort {
             field: field.into(),
+            fold: None,
             order: SortOrder::Desc,
         }
     }
@@ -974,7 +1019,7 @@ impl Filter {
     }
 
     /// Adds a condition: the field `op`-compares true against `value`.
-    pub fn condition(self, field: impl Into<String>, op: Op, value: impl Into<Document>) -> Self {
+    pub fn condition(self, field: impl Into<Field>, op: Op, value: impl Into<Document>) -> Self {
         self.and(Condition::compare(field, op, value))
     }
 
@@ -1000,46 +1045,46 @@ impl Filter {
 
     /// `field == value`. Against null, also true for a missing field
     /// (SPEC §32).
-    pub fn eq(self, field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn eq(self, field: impl Into<Field>, value: impl Into<Document>) -> Self {
         self.condition(field, Op::Eq, value)
     }
 
     /// `field != value` — true for a null or missing field unless `value`
     /// is null (SPEC §32).
-    pub fn ne(self, field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn ne(self, field: impl Into<Field>, value: impl Into<Document>) -> Self {
         self.condition(field, Op::Ne, value)
     }
 
     /// `field < value` — see `Condition::lt`.
-    pub fn lt(self, field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn lt(self, field: impl Into<Field>, value: impl Into<Document>) -> Self {
         self.condition(field, Op::Lt, value)
     }
 
     /// `field <= value`, as `lt`.
-    pub fn lte(self, field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn lte(self, field: impl Into<Field>, value: impl Into<Document>) -> Self {
         self.condition(field, Op::Lte, value)
     }
 
     /// `field > value`, as `lt`.
-    pub fn gt(self, field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn gt(self, field: impl Into<Field>, value: impl Into<Document>) -> Self {
         self.condition(field, Op::Gt, value)
     }
 
     /// `field >= value`, as `lt`.
-    pub fn gte(self, field: impl Into<String>, value: impl Into<Document>) -> Self {
+    pub fn gte(self, field: impl Into<Field>, value: impl Into<Document>) -> Self {
         self.condition(field, Op::Gte, value)
     }
 
     /// The field is a string containing `needle`, ignoring case (see
     /// `Op::Contains`).
-    pub fn contains(self, field: impl Into<String>, needle: impl Into<String>) -> Self {
+    pub fn contains(self, field: impl Into<Field>, needle: impl Into<String>) -> Self {
         self.condition(field, Op::Contains, needle.into())
     }
 
     /// The field is a string beginning with `prefix`, case counting (see
     /// `Op::StartsWith`): `starts_with("title", "Fix")`. An index on the
     /// field reads only the strings that begin with it.
-    pub fn starts_with(self, field: impl Into<String>, prefix: impl Into<String>) -> Self {
+    pub fn starts_with(self, field: impl Into<Field>, prefix: impl Into<String>) -> Self {
         self.condition(field, Op::StartsWith, prefix.into())
     }
 
@@ -1133,7 +1178,7 @@ impl Filter {
     /// The field holds one of `values` (SPEC §115): `Condition::is_in`.
     pub fn is_in<V: Into<Document>>(
         self,
-        field: impl Into<String>,
+        field: impl Into<Field>,
         values: impl IntoIterator<Item = V>,
     ) -> Self {
         self.and(Condition::is_in(field, values))
@@ -1178,17 +1223,17 @@ impl Filter {
     }
 
     /// Sorts by `field`, smallest first — replacing any earlier sort.
-    pub fn sort_asc(self, field: impl Into<String>) -> Self {
+    pub fn sort_asc(self, field: impl Into<Field>) -> Self {
         self.sort_by(field, SortOrder::Asc)
     }
 
     /// Sorts by `field`, largest first — replacing any earlier sort.
-    pub fn sort_desc(self, field: impl Into<String>) -> Self {
+    pub fn sort_desc(self, field: impl Into<Field>) -> Self {
         self.sort_by(field, SortOrder::Desc)
     }
 
     /// Sorts by `field` — replacing any earlier sort.
-    pub fn sort_by(mut self, field: impl Into<String>, order: SortOrder) -> Self {
+    pub fn sort_by(mut self, field: impl Into<Field>, order: SortOrder) -> Self {
         self.sort = Vec::new();
         self.by_key = None;
         self.then_by(field, order)
@@ -1274,20 +1319,22 @@ impl Filter {
     /// finds equal (SPEC §47): `.sort_asc("status").then_desc("created")`
     /// — by status, and within a status newest first. After
     /// `sort_by_key`, for equal keys (§154).
-    pub fn then_asc(self, field: impl Into<String>) -> Self {
+    pub fn then_asc(self, field: impl Into<Field>) -> Self {
         self.then_by(field, SortOrder::Asc)
     }
 
     /// Then by `field`, largest first.
-    pub fn then_desc(self, field: impl Into<String>) -> Self {
+    pub fn then_desc(self, field: impl Into<Field>) -> Self {
         self.then_by(field, SortOrder::Desc)
     }
 
     /// Adds a sort key after the ones before — the first one if there
     /// are none.
-    pub fn then_by(mut self, field: impl Into<String>, order: SortOrder) -> Self {
+    pub fn then_by(mut self, field: impl Into<Field>, order: SortOrder) -> Self {
+        let Field { path, fold } = field.into();
         self.sort.push(Sort {
-            field: field.into(),
+            field: path,
+            fold,
             order,
         });
         self
@@ -1544,6 +1591,7 @@ impl Filter {
         fn of<'a>(condition: &'a Condition, names: &mut Vec<&'a str>) -> Option<()> {
             match condition {
                 Condition::Compare { field, .. }
+                | Condition::Folded { field, .. }
                 | Condition::AgainstNow { field, .. }
                 | Condition::Exists { field }
                 | Condition::IsKind { field, .. }
@@ -1634,7 +1682,9 @@ impl Filter {
         };
         fn of(condition: &Condition, name: &mut impl FnMut(&str) -> Option<()>) -> Option<()> {
             match condition {
-                Condition::Compare { field, .. } => name(field),
+                // Through a fold too (SPEC §214.7): the entry has the
+                // value itself, folded as a document's is.
+                Condition::Compare { field, .. } | Condition::Folded { field, .. } => name(field),
                 Condition::All(conditions) | Condition::Any(conditions) => {
                     conditions.iter().try_for_each(|c| of(c, name))
                 }
@@ -1737,8 +1787,9 @@ impl Filter {
         let k = paths.len();
         let mut order: Vec<usize> = (0..results.len()).collect();
         {
-            let values: Vec<&Document> = (results.iter())
-                .flat_map(|item| paths.iter().map(|path| path.value_or_null(doc_of(item))))
+            let keys = || self.sort.iter().zip(&paths);
+            let values: Vec<Cow<Document>> = (results.iter())
+                .flat_map(|item| keys().map(|(key, path)| key.value(path, doc_of(item))))
                 .collect();
             let of = |i: usize| &values[i * k..(i + 1) * k];
             // Stable: equal in every key, they keep the order they came in.
@@ -2043,7 +2094,9 @@ fn bounds_for<'a>(
         // Nothing tells what a closure lets through (SPEC §136.4). A
         // comparison with the clock bounds a read once it took the time
         // (SPEC §203), as a comparison with a date-time.
+        // No index is on a fold yet (SPEC §214.9, step 2).
         Condition::Not(_)
+        | Condition::Folded { .. }
         | Condition::AgainstNow { .. }
         | Condition::Exists { .. }
         | Condition::IsKind { .. }
@@ -2073,6 +2126,17 @@ fn within(field: &str, condition: &Condition) -> Condition {
             value,
         } => Condition::Compare {
             field: path(inner),
+            op: op.clone(),
+            value: value.clone(),
+        },
+        Condition::Folded {
+            field: inner,
+            fold,
+            op,
+            value,
+        } => Condition::Folded {
+            field: path(inner),
+            fold: *fold,
             op: op.clone(),
             value: value.clone(),
         },
@@ -2428,6 +2492,9 @@ impl Filter {
         let indexes = self.offered(indexes);
         let sort = self.sort.first()?;
         self.limit?;
+        if sort.fold.is_some() {
+            return None; // no index is on a fold yet (SPEC §214.9, step 2)
+        }
         if self.ids().is_some() {
             return None; // a few documents by id beat any walk (SPEC §61)
         }
@@ -2455,7 +2522,9 @@ impl Filter {
                 .sort
                 .iter()
                 .zip(&index.fields[at..])
-                .take_while(|(key, field)| key.field == **field && key.order == sort.order)
+                .take_while(|(key, field)| {
+                    key.fold.is_none() && key.field == **field && key.order == sort.order
+                })
                 .count();
             let better =
                 |(.., fixed, most): &(_, _, _, usize, usize)| (at, served) > (*fixed, *most);
@@ -2562,7 +2631,8 @@ impl Filter {
         if self.by_key.is_some() || self.limit.is_none() || self.ids().is_some() {
             return None;
         }
-        if self.sort.first()?.field != ID_FIELD {
+        let first = self.sort.first()?;
+        if first.field != ID_FIELD || first.fold.is_some() {
             return None;
         }
         let ranges = self.index_ranges(indexes)?;
@@ -2986,7 +3056,8 @@ impl<'f> EntryMatcher<'f> {
                 // The regex needs the whole string (SPEC §169.3).
                 #[cfg(feature = "regex")]
                 Condition::Regex { .. } => return None,
-                Condition::AgainstNow { .. }
+                Condition::Folded { .. }
+                | Condition::AgainstNow { .. }
                 | Condition::Exists { .. }
                 | Condition::IsKind { .. }
                 | Condition::Size { .. }
@@ -3254,7 +3325,7 @@ pub(crate) fn refuse_against_now(conditions: &[Condition]) -> crate::Result<()> 
 /// Whether `condition` names `_id` anywhere.
 fn names_id(condition: &Condition) -> bool {
     match condition {
-        Condition::Compare { field, .. } => field == ID_FIELD,
+        Condition::Compare { field, .. } | Condition::Folded { field, .. } => field == ID_FIELD,
         Condition::All(conditions) | Condition::Any(conditions) => conditions.iter().any(names_id),
         Condition::Not(condition) => names_id(condition),
         _ => false,
@@ -3310,7 +3381,21 @@ pub(crate) enum Matcher<'f> {
         path: Path<'f>,
         op: &'f Op,
         value: &'f Document,
-        needle: Option<String>,
+        needle: Option<Cow<'f, str>>,
+    },
+    /// A comparison through a fold (SPEC §214.3), held as `Compare`
+    /// holds: `value` folded once, each document's as it is checked.
+    Folded {
+        path: Path<'f>,
+        fold: Fold,
+        op: &'f Op,
+        value: Cow<'f, Document>,
+    },
+    /// `In`, through a fold: the strings folded.
+    FoldedIn {
+        path: Path<'f>,
+        fold: Fold,
+        values: std::collections::HashSet<Cow<'f, str>>,
     },
     /// A comparison with the clock that a read didn't resolve (SPEC
     /// §203): `value` the time it stands for when the matcher was made,
@@ -3365,9 +3450,20 @@ impl<'f> Matcher<'f> {
                 op,
                 value,
                 needle: match (op, value) {
-                    (Op::Contains, Document::String(needle)) => Some(fold_case(needle)),
+                    (Op::Contains, Document::String(needle)) => Some(Fold::Case.apply(needle)),
                     _ => None,
                 },
+            },
+            Condition::Folded {
+                field,
+                fold,
+                op,
+                value,
+            } => Matcher::Folded {
+                path: Path::new(field),
+                fold: *fold,
+                op,
+                value: fold.value(value),
             },
             // Every read and every check in memory resolves first, with
             // one time for the whole of it (SPEC §203.2); this is the
@@ -3406,7 +3502,14 @@ impl<'f> Matcher<'f> {
                         .collect(),
                     values,
                 },
-                None => Matcher::Any(conditions.iter().map(Matcher::of).collect()),
+                None => match folded_in_set(conditions) {
+                    Some((field, fold, values)) => Matcher::FoldedIn {
+                        path: Path::new(field),
+                        fold,
+                        values,
+                    },
+                    None => Matcher::Any(conditions.iter().map(Matcher::of).collect()),
+                },
             },
             Condition::Not(condition) => Matcher::Not(Box::new(Matcher::of(condition))),
             Condition::Custom(custom) => Matcher::Custom {
@@ -3434,7 +3537,7 @@ impl<'f> Matcher<'f> {
             } => {
                 let holds = |v: &Document| match (op, needle) {
                     (Op::Contains, Some(needle)) => {
-                        matches!(v, Document::String(haystack) if fold_case(haystack).contains(needle.as_str()))
+                        matches!(v, Document::String(haystack) if Fold::Case.apply(haystack).contains(needle.as_ref()))
                     }
                     _ => value_matches(op, v, value),
                 };
@@ -3444,6 +3547,33 @@ impl<'f> Matcher<'f> {
                         !(path.values(doc).into_iter()).any(|v| value_matches(&Op::Eq, v, value))
                     }
                     (true, _) => path.values(doc).into_iter().any(holds),
+                }
+            }
+            Matcher::Folded {
+                path,
+                fold,
+                op,
+                value,
+            } => {
+                let holds = |op: &Op, v: &Document| match (op, v, value.as_ref()) {
+                    // Both folded already, by a fold that leaves nothing
+                    // for `contains`' own to do.
+                    (Op::Contains, Document::String(text), Document::String(needle)) => {
+                        fold.apply(text).contains(needle.as_str())
+                    }
+                    (_, v, value) => value_matches(op, &fold.value(v), value),
+                };
+                match (path.is_multi(), op) {
+                    (false, _) => holds(op, path.value_or_null(doc)),
+                    (true, Op::Ne) => !path.values(doc).into_iter().any(|v| holds(&Op::Eq, v)),
+                    (true, _) => path.values(doc).into_iter().any(|v| holds(op, v)),
+                }
+            }
+            Matcher::FoldedIn { path, fold, values } => {
+                let holds = |v: &Document| matches!(v, Document::String(s) if values.contains(&fold.apply(s)));
+                match path.is_multi() {
+                    false => holds(path.value_or_null(doc)),
+                    true => path.values(doc).into_iter().any(holds),
                 }
             }
             // A string it matches; on a path with `[*]`, any element one.
@@ -3553,6 +3683,33 @@ fn in_set(branches: &[Condition]) -> Option<(&str, std::collections::HashSet<Pla
     Some((field, values))
 }
 
+/// A field, a fold, and strings folded by it.
+type FoldedSet<'f> = (&'f str, Fold, std::collections::HashSet<Cow<'f, str>>);
+
+/// The field, the fold and the folded values of an OR of `IN_SET_FROM`
+/// or more `Eq`s, all on that field through that fold, each with a
+/// string (SPEC §214.6). `None` for anything else.
+fn folded_in_set(branches: &[Condition]) -> Option<FoldedSet<'_>> {
+    if branches.len() < IN_SET_FROM {
+        return None;
+    }
+    let Some(Condition::Folded { field, fold, .. }) = branches.first() else {
+        return None;
+    };
+    let values = (branches.iter())
+        .map(|branch| match branch {
+            Condition::Folded {
+                field: f,
+                fold: by,
+                op: Op::Eq,
+                value: Document::String(s),
+            } if f == field && by == fold => Some(fold.apply(s)),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some((field, *fold, values))
+}
+
 /// `custom`'s closure on `doc` cut down to `names` (SPEC §136.1), its
 /// panic caught (§136.2). A document read was decoded on the fields the
 /// whole filter names, which may be more: the cut keeps the closure from
@@ -3594,7 +3751,7 @@ fn run_cut<R>(
 /// equal by the second, and so on (SPEC §47) — on values looked up
 /// already (SPEC §102.5): `a` and `b` hold each item's value for each
 /// key, in order.
-fn compare_values(keys: &[Sort], a: &[&Document], b: &[&Document]) -> std::cmp::Ordering {
+fn compare_values(keys: &[Sort], a: &[Cow<Document>], b: &[Cow<Document>]) -> std::cmp::Ordering {
     (keys.iter().zip(a.iter().zip(b)))
         .map(|(key, (a, b))| sort_order(a, b, key.order))
         .find(|ord| ord.is_ne())
@@ -3687,6 +3844,24 @@ mod tests {
                     }
                     value_matches(op, value_or_null(doc, field), value)
                 }
+                // Newer than the model (SPEC §214): each value folded,
+                // then compared as any is; `contains` folds case again,
+                // which changes nothing.
+                Condition::Folded {
+                    field,
+                    fold,
+                    op,
+                    value,
+                } => {
+                    let values: Vec<Document> = match field.contains("[*]") {
+                        true => walk(doc, field, true),
+                        false => vec![value_or_null(doc, field)],
+                    }
+                    .into_iter()
+                    .map(|v| fold.value(v).into_owned())
+                    .collect();
+                    any_matches(op, &fold.value(value), &values)
+                }
                 // Newer than the model (SPEC §203): as a comparison with
                 // the time it stands for now.
                 Condition::AgainstNow { .. } => {
@@ -3732,8 +3907,11 @@ mod tests {
         pub fn compare_by(keys: &[Sort], a: &Document, b: &Document) -> std::cmp::Ordering {
             keys.iter()
                 .map(|key| {
-                    let (a, b) = (value_or_null(a, &key.field), value_or_null(b, &key.field));
-                    sort_order(a, b, key.order)
+                    let of = |doc| match key.fold {
+                        Some(fold) => fold.value(value_or_null(doc, &key.field)).into_owned(),
+                        None => value_or_null(doc, &key.field).clone(),
+                    };
+                    sort_order(&of(a), &of(b), key.order)
                 })
                 .find(|ord| ord.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -3788,8 +3966,18 @@ mod tests {
         let op = ops[rng.below(ops.len())].clone();
         if depth == 0 || rng.below(3) == 0 {
             let field = random_path(rng);
-            return match rng.below(9) {
+            return match rng.below(11) {
                 0 => Condition::Exists { field },
+                9 => Condition::compare(crate::nocase(field), op, random_doc(rng, 0)),
+                // Enough of them are checked as a set (SPEC §214.6).
+                10 => {
+                    let fold = [crate::nocase, crate::noaccent][rng.below(2)];
+                    let values = (0..rng.below(12)).map(|_| match rng.below(20) {
+                        0 => random_doc(rng, 0),
+                        _ => ["A", "strasse", "é"][rng.below(3)].into(),
+                    });
+                    Condition::is_in(fold(field), values.collect::<Vec<_>>())
+                }
                 3 => Condition::IsKind {
                     field,
                     kind: Kind::ALL[rng.below(Kind::ALL.len())],
@@ -3946,6 +4134,11 @@ mod tests {
             let mut f = Filter::new();
             for _ in 0..1 + rng.below(3) {
                 let field = fields[rng.below(fields.len())];
+                let field: Field = match rng.below(4) {
+                    0 => crate::nocase(field),
+                    1 => crate::noaccent(field),
+                    _ => field.into(),
+                };
                 f = f.then_by(field, [SortOrder::Asc, SortOrder::Desc][rng.below(2)]);
             }
             let f = f
@@ -5658,6 +5851,7 @@ mod tests {
                 cond("k", Op::Eq, Document::Array(vec![])),
             ],
             sort: vec![Sort {
+                fold: None,
                 field: "y".into(),
                 order: SortOrder::Desc,
             }],
@@ -5823,6 +6017,7 @@ mod tests {
         let at = |n| doc(&[("meta", doc(&[("rank", Document::Int(n))]))]);
         let sorted = Filter {
             sort: vec![Sort {
+                fold: None,
                 field: "meta.rank".into(),
                 order: SortOrder::Desc,
             }],
@@ -5881,6 +6076,7 @@ mod tests {
 
         let asc = Filter {
             sort: vec![Sort {
+                fold: None,
                 field: "age".into(),
                 order: SortOrder::Asc,
             }],
@@ -5898,6 +6094,7 @@ mod tests {
 
         let desc = Filter {
             sort: vec![Sort {
+                fold: None,
                 field: "age".into(),
                 order: SortOrder::Desc,
             }],
@@ -5940,6 +6137,7 @@ mod tests {
 
         let filter = Filter {
             sort: vec![Sort {
+                fold: None,
                 field: "tst".into(),
                 order: SortOrder::Desc,
             }],
@@ -5995,6 +6193,7 @@ mod tests {
             text(
                 Filter {
                     sort: vec![Sort {
+                        fold: None,
                         field: "v".into(),
                         order,
                     }],
@@ -6040,6 +6239,7 @@ mod tests {
                 value: Document::Int(18),
             }],
             sort: vec![Sort {
+                fold: None,
                 field: "age".into(),
                 order: SortOrder::Asc,
             }],

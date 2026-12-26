@@ -1612,3 +1612,20 @@ limit, batches and a write-ahead log. Since then:
     where they were 0.6 to 0.7 s. The rows are the same; nothing in the
     API, the text, the file format or the ABI changed. The `queries`
     fuzz target cuts group fields too.
+183. **An OR of many values, checked as a set** (§213): `is_in` of 8 or
+    more values on one path, ids or a field's, is checked against a set
+    of them, on documents and on index entries, not branch by branch. An
+    OR of 10,000 ids takes 14 ms where it took 347. The results are the
+    same; nothing in the API, the text, the file format or the ABI
+    changed.
+184. **Text compared without case or accents** (§214, step 1
+    of 2): `nocase(name) = "ada"` and `order by noaccent(name)`, in
+    code `trunkdb::nocase` and `noaccent` where a path goes in a
+    comparison, `is_in`, `contains`, `starts_with` or a sort. `nocase`
+    is Unicode's case folding; `noaccent` leaves the marks off Latin
+    letters too, so `Übung` sorts with `u`. The rules are trunkdb's own
+    tables (Unicode 16), `contains` goes by them as well: it finds a
+    Greek word ending in a sigma within a longer one, which it missed.
+    Read from documents; an index on a fold is step 2. C#, Python and the
+    command have both through the text. Calls that pass a path as a
+    string read as before.

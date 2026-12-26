@@ -437,6 +437,11 @@ limit and a selection, applied in that order [§72](spec/72-skip-for-paging.md)
   values, an OR of `eq`s read as a point of an index per value [§115](spec/115-a-list-of-values-in.md),
   and from 8 values on checked against a set of them, on a document or
   an index entry, rather than branch by branch [§213](spec/213-an-or-of-many-values-checked-as-a-set.md);
+- **text without case or accents:** a path in a fold, `nocase(name)` or
+  `noaccent(name)`, in these comparisons and in a sort; both sides
+  folded, character by character, by tables of trunkdb's own (`fold/`),
+  which `contains` uses too; no index serves one yet
+  [§214](spec/214-text-compared-without-case-or-accents.md);
 - **comparisons with the clock**, `older_than`, `newer_than` and
   `against_now`, `last_seen < now - 10m` in the text: the time read once
   per read, then a comparison with that date-time, which an index
@@ -958,6 +963,7 @@ cd bench && cargo run --release --bin long_read     # one long snapshot beside s
 cd bench && cargo run --release --bin select        # reads with a selection (§106)
 cd bench && cargo run --release --bin aggregate     # aggregates by group (§107, §126)
 cd bench && cargo run --release --bin trunc         # groups by a cut date-time (§211, §212)
+cd bench && cargo run --release --bin folds         # conditions and sorts through a fold (§214)
 ```
 
 Each gap had a measured cause, fixed one at a time:
@@ -1059,6 +1065,8 @@ src/
 │                        entries deciding a filter
 ├── values.rs          how two values compare: equality, the sort
 │                        order, operators on one value
+├── fold/              nocase and noaccent: Field, a path in a fold,
+│                        and the Unicode tables, with their generator
 ├── query_text.rs      a filter as text, read and printed; templates
 ├── path.rs            field paths, parsed once per query
 ├── select.rs          projection: the fields a read hands out

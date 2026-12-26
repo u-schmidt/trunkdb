@@ -9,6 +9,7 @@
 use crate::aggregate::{Column, GroupWindow, Kind, Size, Window};
 use crate::datetime::{Date, DateTime, Time};
 use crate::document::{DocId, Document};
+use crate::fold::{Field, Fold};
 use crate::query::{
     Aggregate, Condition, Filter, Hint, Kind as ValueKind, Offset, Op, Sort, SortOrder,
 };
@@ -776,7 +777,7 @@ impl<'t> Parser<'t> {
                     "`key(…)` is a closure in code, which has no text: build the filter in code",
                 );
             }
-            let field = self.path()?;
+            let Field { path, fold } = self.field()?;
             let order = match self.keyword("desc") {
                 true => SortOrder::Desc,
                 false => {
@@ -784,7 +785,11 @@ impl<'t> Parser<'t> {
                     SortOrder::Asc
                 }
             };
-            keys.push(Sort { field, order });
+            keys.push(Sort {
+                field: path,
+                fold,
+                order,
+            });
             if !self.eat(",") {
                 return Ok(keys);
             }
@@ -1033,6 +1038,58 @@ impl<'t> Parser<'t> {
         hint
     }
 
+    /// A path, or one in a fold (SPEC §214.1): `nocase(name)`,
+    /// `noaccent(name)`. A field named `nocase` is a path where no `(`
+    /// follows it.
+    fn field(&mut self) -> Parsed<Field> {
+        for fold in [Fold::Case, Fold::Accent] {
+            if self.at_function(fold.name()) {
+                self.keyword(fold.name());
+                self.expect("(")?;
+                let path = self.path()?;
+                self.expect(")")?;
+                return Ok(Field {
+                    path,
+                    fold: Some(fold),
+                });
+            }
+        }
+        Ok(self.path()?.into())
+    }
+
+    /// The comparison after a field in a fold (SPEC §214.3): the
+    /// operators that compare text, `in` among them.
+    fn folded(&mut self, field: Field) -> Parsed<Condition> {
+        if self.keyword("in") {
+            return self.list(field);
+        }
+        let start = self.at;
+        if self.keyword("not") {
+            if self.keyword("in") {
+                return Ok(Condition::Not(Box::new(self.list(field)?)));
+            }
+            self.at = start;
+        }
+        if let Some(op) = self.op() {
+            return Ok(Condition::compare(field, op, self.value()?));
+        }
+        let name = field.fold.map_or("", Fold::name);
+        for (word, instead) in [
+            ("matches", "a regex ignores case by itself, with `(?i)`"),
+            ("is", "it asks nothing about text"),
+            ("has", "put the fold inside: `tags has (nocase(@) = …)`"),
+        ] {
+            let at = self.at;
+            if self.keyword(word) {
+                return self.error_at(
+                    at,
+                    format!("`{word}` takes the field without `{name}(…)`: {instead}"),
+                );
+            }
+        }
+        self.expected("a comparison (=, !=, <, <=, >, >=, contains, starts with, in)")
+    }
+
     /// `use index <fields>` or `use no index`, if next: `use_index` and
     /// `no_index` (SPEC §132.4). The fields as an index is named, one
     /// path or several in parentheses: `use index (status, created)`.
@@ -1137,7 +1194,11 @@ impl<'t> Parser<'t> {
             let size = self.count()?;
             return Ok(Condition::Size { field, op, size });
         }
-        let field = self.path()?;
+        let field = self.field()?;
+        if field.fold.is_some() {
+            return self.folded(field);
+        }
+        let field = field.path;
         if self.keyword("is") {
             let not = self.keyword("not");
             if self.keyword("null") {
@@ -1158,11 +1219,11 @@ impl<'t> Parser<'t> {
             });
         }
         if self.keyword("in") {
-            return self.list(field);
+            return self.list(field.into());
         }
         if self.keyword("not") {
             self.expect_keyword("in")?;
-            return Ok(Condition::Not(Box::new(self.list(field)?)));
+            return Ok(Condition::Not(Box::new(self.list(field.into())?)));
         }
         if self.keyword("has") {
             self.expect("(")?;
@@ -1268,7 +1329,7 @@ impl<'t> Parser<'t> {
 
     /// `(value, …)` after `in` (SPEC §115): an `eq` of `field` per value,
     /// as `Condition::is_in` makes them.
-    fn list(&mut self, field: String) -> Parsed<Condition> {
+    fn list(&mut self, field: Field) -> Parsed<Condition> {
         // `in :list`, the whole list (SPEC §163.1).
         if let Some(list) = self.parameter(Place::List)? {
             let values = match list {
@@ -1600,7 +1661,7 @@ impl fmt::Display for Aggregate {
         if !rows.sort.is_empty() {
             write!(f, "{gap}order by ")?;
             write_list(f, &rows.sort, |f, sort| {
-                write_path(f, &sort.field)?;
+                write_field(f, &sort.field, sort.fold)?;
                 match sort.order {
                     SortOrder::Asc => Ok(()),
                     SortOrder::Desc => f.write_str(" desc"),
@@ -1813,7 +1874,7 @@ impl fmt::Display for Filter {
                 }
             }
             write_list(f, &self.sort, |f, sort| {
-                write_path(f, &sort.field)?;
+                write_field(f, &sort.field, sort.fold)?;
                 match sort.order {
                     SortOrder::Asc => Ok(()),
                     SortOrder::Desc => f.write_str(" desc"),
@@ -1873,13 +1934,13 @@ fn write_list<T>(
 fn write_condition(f: &mut Formatter<'_>, condition: &Condition, least: u8) -> fmt::Result {
     // An OR of `eq`s of one field is `in`, and its NOT `not in` (SPEC
     // §115): one comparison each, needing no parentheses.
-    if let Some((field, values)) = in_list(condition) {
-        return write_in(f, field, " in (", &values);
+    if let Some((field, fold, values)) = in_list(condition) {
+        return write_in(f, field, fold, " in (", &values);
     }
     if let Condition::Not(inner) = condition
-        && let Some((field, values)) = in_list(only(inner))
+        && let Some((field, fold, values)) = in_list(only(inner))
     {
-        return write_in(f, field, " not in (", &values);
+        return write_in(f, field, fold, " not in (", &values);
     }
     // A kind's NOT is `is not` (SPEC §159.3), as a stored null's is.
     if let Condition::Not(inner) = condition
@@ -1911,6 +1972,17 @@ fn write_condition(f: &mut Formatter<'_>, condition: &Condition, least: u8) -> f
                     write_value(f, value)?;
                 }
             }
+        }
+        // Never `is null`, which the parser refuses after a fold.
+        Condition::Folded {
+            field,
+            fold,
+            op,
+            value,
+        } => {
+            write_field(f, field, Some(*fold))?;
+            write!(f, " {} ", op_text(op))?;
+            write_value(f, value)?;
         }
         Condition::IsKind { field, kind } => {
             write_path(f, field)?;
@@ -1978,41 +2050,50 @@ fn only(mut condition: &Condition) -> &Condition {
     condition
 }
 
-/// The field and values of an OR of two or more `eq`s of one field. A
+/// The field, its fold, and the values of an OR of two or more `eq`s of
+/// one field, through one fold or none. A
 /// branch is looked at past an AND or OR of it alone, as it prints: else
 /// `Any([All([a = 1]), a = 2])` printed `a = 1 or a = 2`, which reads
 /// back as `in` and prints so, and the text didn't read back the same.
-fn in_list(condition: &Condition) -> Option<(&str, Vec<&Document>)> {
+fn in_list(condition: &Condition) -> Option<(&str, Option<Fold>, Vec<&Document>)> {
     let Condition::Any(any) = only(condition) else {
         return None;
     };
     let mut field = None;
     let mut values = Vec::new();
     for branch in any {
-        let Condition::Compare {
-            field: this,
-            op: Op::Eq,
-            value,
-        } = only(branch)
-        else {
-            return None;
+        let (this, value) = match only(branch) {
+            Condition::Compare {
+                field,
+                op: Op::Eq,
+                value,
+            } => ((field.as_str(), None), value),
+            Condition::Folded {
+                field,
+                fold,
+                op: Op::Eq,
+                value,
+            } => ((field.as_str(), Some(*fold)), value),
+            _ => return None,
         };
         if field.is_some_and(|field| field != this) {
             return None;
         }
-        field = Some(this.as_str());
+        field = Some(this);
         values.push(value);
     }
-    (values.len() >= 2).then_some((field?, values))
+    let (field, fold) = field?;
+    (values.len() >= 2).then_some((field, fold, values))
 }
 
 fn write_in(
     f: &mut Formatter<'_>,
     field: &str,
+    fold: Option<Fold>,
     keyword: &str,
     values: &[&Document],
 ) -> fmt::Result {
-    write_path(f, field)?;
+    write_field(f, field, fold)?;
     f.write_str(keyword)?;
     write_list(f, values, |f, value| write_value(f, value))?;
     f.write_char(')')
@@ -2044,6 +2125,16 @@ pub(crate) fn op_text(op: &Op) -> &'static str {
         Op::Contains => "contains",
         Op::StartsWith => "starts with",
     }
+}
+
+/// A path, in its fold if it has one, as `field` reads it.
+fn write_field(f: &mut Formatter<'_>, path: &str, fold: Option<Fold>) -> fmt::Result {
+    let Some(fold) = fold else {
+        return write_path(f, path);
+    };
+    write!(f, "{}(", fold.name())?;
+    write_path(f, path)?;
+    f.write_char(')')
 }
 
 /// `path` as `path` reads it: names that aren't bare words, or are
@@ -3086,6 +3177,15 @@ mod tests {
         .clone()
     }
 
+    /// A path, one time in three in a fold (SPEC §214).
+    fn random_field(rng: &mut XorShift) -> Field {
+        match rng.below(6) {
+            0 => crate::nocase(random_path(rng)),
+            1 => crate::noaccent(random_path(rng)),
+            _ => random_path(rng).into(),
+        }
+    }
+
     fn random_condition(rng: &mut XorShift, depth: usize) -> Condition {
         let kinds = if depth == 0 { 5 } else { 9 };
         let few = |rng: &mut XorShift| {
@@ -3094,7 +3194,7 @@ mod tests {
                 .collect()
         };
         match rng.below(kinds) {
-            0 | 1 => Condition::compare(random_path(rng), random_op(rng), random_value(rng, 1)),
+            0 | 1 => Condition::compare(random_field(rng), random_op(rng), random_value(rng, 1)),
             2 if rng.below(2) == 0 => Condition::exists(random_path(rng)),
             2 => {
                 let kind = ValueKind::ALL[rng.below(ValueKind::ALL.len())];
@@ -3104,7 +3204,7 @@ mod tests {
             4 => {
                 let values: Vec<Document> =
                     (0..rng.below(4)).map(|_| random_value(rng, 1)).collect();
-                Condition::is_in(random_path(rng), values)
+                Condition::is_in(random_field(rng), values)
             }
             5 => Condition::elem_match(random_path(rng), random_condition(rng, depth - 1)),
             6 => Condition::All(few(rng)),
@@ -3120,7 +3220,7 @@ mod tests {
         }
         for _ in 0..rng.below(3) {
             let order = [SortOrder::Asc, SortOrder::Desc][rng.below(2)];
-            filter = filter.then_by(random_path(rng), order);
+            filter = filter.then_by(random_field(rng), order);
         }
         if rng.below(3) == 0 {
             filter = filter.limit(rng.below(5));

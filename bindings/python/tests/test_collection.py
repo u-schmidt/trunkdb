@@ -25,6 +25,14 @@ def test_find_with_a_filter_and_params(team):
     assert team.find('name = "nobody"') == []
 
 
+def test_a_fold_finds_and_sorts_text_without_case_or_accents(tasks):
+    for name in ["Zelt", "Übung", "erde", "ULM", "ulm"]:
+        tasks.insert({"name": name})
+    assert tasks.count("nocase(name) = :n", {"n": "Ulm"}) == 2
+    found = tasks.find("order by noaccent(name), name limit 4")
+    assert names(found) == ["erde", "Übung", "ULM", "ulm"]
+
+
 def test_find_one_count_and_get(team):
     assert team.find_one("n > 2")["name"] == "ada"
     assert team.find_one("n > 5") is None

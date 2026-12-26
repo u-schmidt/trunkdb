@@ -764,6 +764,7 @@ fn typed_nested_fields_are_filtered_indexed_and_sorted_by_path() {
 
     let in_berlin = Filter {
         sort: vec![crate::query::Sort {
+            fold: None,
             field: "address.zip".to_string(),
             order: SortOrder::Desc,
         }],
