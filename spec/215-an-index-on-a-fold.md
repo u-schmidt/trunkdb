@@ -78,6 +78,11 @@ for the value, the documents are read. The decision about an entry is
 kept while the bytes it came from stay the same (§104), so it is taken
 from the bytes of the speaking fields alone.
 
+What the filter asks for is listed once a field and fold, however many
+conditions name it. At first it was once a condition, and each compared
+with all: an `in` of 10,000 values took 506 ms where it had taken 44
+(found in review; 45 ms since).
+
 ## 215.4 What it doesn't serve
 - **`name = "Ada"`** by an index on `nocase(name)`: it could read all
   that fold to `ada` and check each. An index on `name` can stand beside

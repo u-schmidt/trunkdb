@@ -1683,21 +1683,63 @@ impl Filter {
         if sort && self.by_key.is_some() {
             return None;
         }
+        let asked = self.asked(fields, sort)?;
+        let mut named = vec![false; fields.len()];
+        for one in &asked {
+            // The field in the fold, if that is all that's asked of the
+            // path; else the plain one, which tells everything.
+            let alone = (asked.iter()).all(|other| other.path != one.path || other == one);
+            let at = (fields.iter().position(|field| alone && *field == *one))
+                .or_else(|| fields.iter().position(|field| *field == *one.path))?;
+            named[at] = true;
+        }
+        Some(named)
+    }
+
+    /// Each field, in its fold, that the filter asks an entry for, once,
+    /// however many conditions name it: an `in` of 10,000 values names one
+    /// 10,000 times, and `covered_by` compares these with each other.
+    /// Without `_id`, which every entry has. `None` where one isn't in the
+    /// index, or a condition isn't decided on an entry.
+    fn asked(&self, fields: &[Field], sort: bool) -> Option<Vec<FieldRef<'_>>> {
         let mut asked: Vec<FieldRef> = Vec::new();
-        fn of<'c>(condition: &'c Condition, asked: &mut Vec<FieldRef<'c>>) -> Option<()> {
+        fn ask<'c>(
+            field: FieldRef<'c>,
+            fields: &[Field],
+            asked: &mut Vec<FieldRef<'c>>,
+        ) -> Option<()> {
+            if field.path != ID_FIELD && !asked.contains(&field) {
+                fields.iter().find(|f| f.path == field.path)?;
+                asked.push(field);
+            }
+            Some(())
+        }
+        fn of<'c>(
+            condition: &'c Condition,
+            fields: &[Field],
+            asked: &mut Vec<FieldRef<'c>>,
+        ) -> Option<()> {
             match condition {
-                Condition::Compare { field, .. } => asked.push(FieldRef {
-                    path: field,
-                    fold: None,
-                }),
-                Condition::Folded { field, fold, .. } => asked.push(FieldRef {
-                    path: field,
-                    fold: Some(*fold),
-                }),
+                Condition::Compare { field, .. } => ask(
+                    FieldRef {
+                        path: field,
+                        fold: None,
+                    },
+                    fields,
+                    asked,
+                )?,
+                Condition::Folded { field, fold, .. } => ask(
+                    FieldRef {
+                        path: field,
+                        fold: Some(*fold),
+                    },
+                    fields,
+                    asked,
+                )?,
                 Condition::All(conditions) | Condition::Any(conditions) => {
-                    conditions.iter().try_for_each(|c| of(c, asked))?
+                    conditions.iter().try_for_each(|c| of(c, fields, asked))?
                 }
-                Condition::Not(condition) => of(condition, asked)?,
+                Condition::Not(condition) => of(condition, fields, asked)?,
                 // A closure is called on a document, never on an entry
                 // (SPEC §136.4). A kind isn't decided on one (§159.2), nor
                 // a regex (§169.3).
@@ -1715,22 +1757,14 @@ impl Filter {
             Some(())
         }
         for condition in &self.conditions {
-            of(condition, &mut asked)?;
+            of(condition, fields, &mut asked)?;
         }
         if sort {
-            asked.extend(self.sort.iter().map(Sort::by));
+            for key in &self.sort {
+                ask(key.by(), fields, &mut asked)?;
+            }
         }
-        asked.retain(|field| field.path != ID_FIELD);
-        let mut named = vec![false; fields.len()];
-        for one in &asked {
-            // The field in the fold, if that is all that's asked of the
-            // path; else the plain one, which tells everything.
-            let alone = (asked.iter()).all(|other| other.path != one.path || other == one);
-            let at = (fields.iter().position(|field| alone && *field == *one))
-                .or_else(|| fields.iter().position(|field| *field == *one.path))?;
-            named[at] = true;
-        }
-        Some(named)
+        Some(asked)
     }
 
     /// Applies conditions, then sort, then skip, then limit — in that
@@ -6522,5 +6556,25 @@ mod tests {
         );
         let text = r#"v starts with {"$binary":"AA=="}"#;
         assert_eq!(text.parse::<Filter>().unwrap().to_string(), text);
+    }
+
+    /// What an entry is asked for is listed once a field, not once a
+    /// condition: `covered_by` was quadratic in the values of an `in`
+    /// (SPEC §215.3).
+    #[test]
+    fn a_long_in_asks_an_entry_for_its_field_once() {
+        let names = || (0..10_000).map(|i| format!("n{i}"));
+        let fields = [Field::from("name"), crate::nocase("name")];
+        let filter = Filter::new()
+            .and(Condition::is_in("name", names()))
+            .and(Condition::is_in(crate::nocase("name"), names()))
+            .gt("_id", crate::DocId([0; 16]))
+            .sort_asc("name");
+        let asked = filter.asked(&fields, true).unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(fields[0] == asked[0] && fields[1] == asked[1]);
+        assert_eq!(filter.covered_by(&fields, true), Some(vec![true, false]));
+        // A path the index hasn't got: the document is read.
+        assert!(filter.eq("x", 1).asked(&fields, true).is_none());
     }
 }
