@@ -311,3 +311,36 @@ internal sealed class SingleConverter : JsonConverter<float>
         }
     }
 }
+
+/// <summary>An index's field: its path, or <c>{"nocase": path}</c> (SPEC §215.6).</summary>
+internal sealed class IndexFieldConverter : JsonConverter<IndexField>
+{
+    public override IndexField Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            return new IndexField(reader.GetString()!);
+        }
+        if (reader.TokenType != JsonTokenType.StartObject || !reader.Read() || reader.TokenType != JsonTokenType.PropertyName)
+        {
+            throw new JsonException("an index's field is a path, or an object naming its fold");
+        }
+        var fold = reader.GetString();
+        reader.Read();
+        var path = reader.GetString()!;
+        reader.Read();
+        return new IndexField(path, fold);
+    }
+
+    public override void Write(Utf8JsonWriter writer, IndexField value, JsonSerializerOptions options)
+    {
+        if (value.Fold is null)
+        {
+            writer.WriteStringValue(value.Path);
+            return;
+        }
+        writer.WriteStartObject();
+        writer.WriteString(value.Fold, value.Path);
+        writer.WriteEndObject();
+    }
+}

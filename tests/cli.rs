@@ -125,14 +125,14 @@ fn a_file_it_cannot_read_is_reported_as_before() {
     std::fs::write(&input, EXPORT).unwrap();
     assert!(trunkdb(&["import", &newer, &input]).status.success());
     let mut bytes = std::fs::read(&newer).unwrap();
-    bytes[28..32].copy_from_slice(&18u32.to_le_bytes());
+    bytes[28..32].copy_from_slice(&19u32.to_le_bytes());
     std::fs::write(&newer, &bytes).unwrap();
 
     for (file, message) in [
         (&notes, "not a trunkdb file (bad magic)".to_string()),
         (
             &newer,
-            "file has format 18, newer than this build's 17 — open it with a newer trunkdb"
+            "file has format 19, newer than this build's 18 — open it with a newer trunkdb"
                 .to_string(),
         ),
     ] {
@@ -167,7 +167,7 @@ fn import_info_check_and_export_round_trip() {
     let output = trunkdb(&["info", &db]);
     assert!(output.status.success());
     let info = stdout(&output);
-    assert!(info.contains("format 17"), "{info}");
+    assert!(info.contains("format 18"), "{info}");
     // The releases (SPEC §125), beside the format.
     let release = trunkdb::RELEASE;
     assert!(
@@ -204,7 +204,7 @@ fn import_info_check_and_export_round_trip() {
     let output = trunkdb(&["export", &db]);
     assert_eq!(stdout(&output), exported);
     assert!(
-        exported.starts_with("{\"$trunkdb_export\":4}\n"),
+        exported.starts_with("{\"$trunkdb_export\":5}\n"),
         "{exported}"
     );
     assert!(exported.contains(r#"{"field":"email","unique":true}"#));
@@ -1032,7 +1032,7 @@ fn info_and_fields_print_json_for_a_program() {
     let output = trunkdb(&["info", &db, "--json"]);
     assert!(output.status.success());
     let info: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(info["format"], 17);
+    assert_eq!(info["format"], 18);
     assert_eq!(info["written_by"], trunkdb::RELEASE.to_string());
     let collections = info["collections"].as_array().unwrap();
     let users = collections.iter().find(|c| c["name"] == "users").unwrap();
@@ -1438,6 +1438,29 @@ fn indexes_and_collections_are_added_and_dropped() {
     let output = trunkdb(&["index", &db, "users", "add", "name", "--unique"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(!stdout(&trunkdb(&["info", &db])).contains("name (unique)"));
+
+    // Fields in a fold (SPEC §215.6), found by a filter's.
+    let folded = ["age", "noaccent(name)"];
+    let output = trunkdb(&["index", &db, "users", "add", folded[0], folded[1]]);
+    assert_eq!(
+        stderr(&output),
+        "added index (age, noaccent(name)) to users\n"
+    );
+    let output = trunkdb(&["index", &db, "users", "add", "nocase(name)"]);
+    assert!(output.status.success());
+    let info = stdout(&trunkdb(&["info", &db]));
+    assert!(
+        info.contains("(age, noaccent(name)), nocase(name)"),
+        "{info}"
+    );
+    let output = trunkdb(&["find", &db, "users", r#"nocase(name) = "ADA""#, "--explain"]);
+    let text = stdout(&output) + &stderr(&output);
+    assert!(text.contains("index on nocase(name)"), "{text}");
+    let output = trunkdb(&["index", &db, "users", "drop", folded[0], folded[1]]);
+    assert_eq!(
+        stderr(&output),
+        "dropped index (age, noaccent(name)) of users\n"
+    );
 
     let output = trunkdb(&["index", &db, "users", "drop", "name", "age"]);
     assert_eq!(stderr(&output), "dropped index (name, age) of users\n");

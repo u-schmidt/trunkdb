@@ -5,6 +5,7 @@ use crate::data::{self, Stored};
 use crate::database::{Database, ReadGuard, Revision};
 use crate::document::{DocId, Document};
 use crate::explain::Trace;
+use crate::fold::Field;
 use crate::id::IdGenerator;
 use crate::index::{BTreeIndex, key};
 use crate::live::{LiveAggregate, LiveQuery};
@@ -69,7 +70,7 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// What `ensure_index`, `ensure_unique_index` and `drop_index` take: one
+/// What `ensure_index`, `ensure_index_with` and `drop_index` take: one
 /// field — `"age"`, `"address.city"`, `"tags[*]"` — or several, for a
 /// compound index (SPEC §43): `["status", "created"]`.
 ///
@@ -77,7 +78,7 @@ impl<'a> Scope<'a> {
 /// forms field names come in.
 pub trait IndexFields: sealed::Sealed {
     #[doc(hidden)]
-    fn into_fields(self) -> Vec<String>;
+    fn into_fields(self) -> Vec<Field>;
 }
 
 mod sealed {
@@ -91,56 +92,113 @@ mod sealed {
     impl Sealed for Vec<String> {}
     impl Sealed for Vec<&str> {}
     impl Sealed for &[String] {}
+    impl Sealed for crate::Field {}
+    impl Sealed for &crate::Field {}
+    impl<const N: usize> Sealed for [crate::Field; N] {}
+    impl Sealed for Vec<crate::Field> {}
+    impl Sealed for &[crate::Field] {}
 }
 
 impl IndexFields for &str {
-    fn into_fields(self) -> Vec<String> {
-        vec![self.to_string()]
+    fn into_fields(self) -> Vec<Field> {
+        vec![self.into()]
     }
 }
 
 impl IndexFields for String {
-    fn into_fields(self) -> Vec<String> {
-        vec![self]
+    fn into_fields(self) -> Vec<Field> {
+        vec![self.into()]
     }
 }
 
 impl IndexFields for &String {
-    fn into_fields(self) -> Vec<String> {
-        vec![self.clone()]
+    fn into_fields(self) -> Vec<Field> {
+        vec![self.clone().into()]
     }
 }
 
 impl<const N: usize> IndexFields for [&str; N] {
-    fn into_fields(self) -> Vec<String> {
-        self.iter().map(|field| field.to_string()).collect()
+    fn into_fields(self) -> Vec<Field> {
+        self.iter().copied().map(Field::from).collect()
     }
 }
 
 impl IndexFields for &[&str] {
-    fn into_fields(self) -> Vec<String> {
-        self.iter().map(|field| field.to_string()).collect()
+    fn into_fields(self) -> Vec<Field> {
+        self.iter().copied().map(Field::from).collect()
     }
 }
 
 /// Field names known only at run time, from a configuration say.
 impl IndexFields for Vec<String> {
-    fn into_fields(self) -> Vec<String> {
-        self
+    fn into_fields(self) -> Vec<Field> {
+        self.into_iter().map(Field::from).collect()
     }
 }
 
 impl IndexFields for Vec<&str> {
-    fn into_fields(self) -> Vec<String> {
-        self.into_iter().map(str::to_string).collect()
+    fn into_fields(self) -> Vec<Field> {
+        self.into_iter().map(Field::from).collect()
     }
 }
 
 impl IndexFields for &[String] {
-    fn into_fields(self) -> Vec<String> {
+    fn into_fields(self) -> Vec<Field> {
+        self.iter().map(|field| field.clone().into()).collect()
+    }
+}
+
+/// `nocase("email")`, `noaccent("name")` (SPEC §215).
+impl IndexFields for Field {
+    fn into_fields(self) -> Vec<Field> {
+        vec![self]
+    }
+}
+
+impl IndexFields for &Field {
+    fn into_fields(self) -> Vec<Field> {
+        vec![self.clone()]
+    }
+}
+
+impl<const N: usize> IndexFields for [Field; N] {
+    fn into_fields(self) -> Vec<Field> {
+        self.into()
+    }
+}
+
+impl IndexFields for Vec<Field> {
+    fn into_fields(self) -> Vec<Field> {
+        self
+    }
+}
+
+/// An index's fields as `IndexInfo::fields` gives them.
+impl IndexFields for &[Field] {
+    fn into_fields(self) -> Vec<Field> {
         self.to_vec()
     }
 }
+
+/// Fields some of which have a fold: `("country", noaccent("name"))`,
+/// where an array would need them all of one type (SPEC §215.1).
+macro_rules! tuple_of_fields {
+    ($($T:ident $at:tt),+) => {
+        impl<$($T: Into<Field>),+> sealed::Sealed for ($($T,)+) {}
+        impl<$($T: Into<Field>),+> IndexFields for ($($T,)+) {
+            fn into_fields(self) -> Vec<Field> {
+                vec![$(self.$at.into()),+]
+            }
+        }
+    };
+}
+tuple_of_fields!(A 0, B 1);
+tuple_of_fields!(A 0, B 1, C 2);
+tuple_of_fields!(A 0, B 1, C 2, D 3);
+tuple_of_fields!(A 0, B 1, C 2, D 3, E 4);
+tuple_of_fields!(A 0, B 1, C 2, D 3, E 4, F 5);
+tuple_of_fields!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+tuple_of_fields!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 use std::marker::PhantomData;
 
 /// The public-facing API. A `Collection` is a lightweight handle: a clone
@@ -392,7 +450,10 @@ impl<T> Collection<T> {
         }
         for (i, field) in fields.iter().enumerate() {
             // Each step a field name, then any number of `[*]` (SPEC §42).
-            let names = field.split('.').map(|step| step.trim_end_matches("[*]"));
+            let names = field
+                .path
+                .split('.')
+                .map(|step| step.trim_end_matches("[*]"));
             if names.clone().next() == Some("_id") {
                 return Err(primary_key_error());
             }
@@ -404,14 +465,17 @@ impl<T> Collection<T> {
                     "in an index path, only `[*]`, right after a name, may use brackets",
                 ));
             }
-            if fields.len() > 1 && crate::query::is_multi(field) {
+            if fields.len() > 1 && crate::query::is_multi(&field.path) {
                 return Err(invalid(
                     "a compound index can't be on array elements (`[*]`): one entry per \
                      document is what lets it sort (SPEC §43)",
                 ));
             }
             if fields[..i].contains(field) {
-                return Err(invalid(&format!("{field:?} is in the index twice")));
+                return Err(invalid(&format!(
+                    "{:?} is in the index twice",
+                    field.to_string()
+                )));
             }
         }
         self.db
@@ -425,7 +489,7 @@ impl<T> Collection<T> {
         let fields = fields.into_fields();
         if fields
             .iter()
-            .any(|f| f.split('.').next().map(|s| s.trim_end_matches("[*]")) == Some("_id"))
+            .any(|f| f.path.split('.').next().map(|s| s.trim_end_matches("[*]")) == Some("_id"))
         {
             return Err(primary_key_error());
         }

@@ -251,13 +251,13 @@ public sealed class Collection<T> : CollectionView<T>
     }
 
     /// <summary>Makes an index on <paramref name="field"/> if there is none; true if it made one.</summary>
-    public bool EnsureIndex(string field, bool unique = false, bool sparse = false) =>
+    public bool EnsureIndex(IndexField field, bool unique = false, bool sparse = false) =>
         EnsureIndex([field], unique, sparse);
 
     /// <summary>Makes an index on <paramref name="fields"/>, in their order, if there is none; true if it made one.</summary>
     /// <exception cref="TrunkDbException">There is one on them of other options (<see cref="ErrorCode.InvalidArgument"/>).</exception>
     /// <exception cref="DuplicateValueException">It is unique, and two documents have one value.</exception>
-    public bool EnsureIndex(IReadOnlyList<string> fields, bool unique = false, bool sparse = false)
+    public bool EnsureIndex(IReadOnlyList<IndexField> fields, bool unique = false, bool sparse = false)
     {
         ArgumentNullException.ThrowIfNull(fields);
         var options = $$"""{"unique":{{(unique ? "true" : "false")}},"sparse":{{(sparse ? "true" : "false")}}}""";
@@ -266,10 +266,10 @@ public sealed class Collection<T> : CollectionView<T>
     }
 
     /// <summary>Drops the index on <paramref name="field"/>; false if there is none.</summary>
-    public bool DropIndex(string field) => DropIndex([field]);
+    public bool DropIndex(IndexField field) => DropIndex([field]);
 
     /// <summary>Drops the index on <paramref name="fields"/>; false if there is none.</summary>
-    public bool DropIndex(IReadOnlyList<string> fields)
+    public bool DropIndex(IReadOnlyList<IndexField> fields)
     {
         ArgumentNullException.ThrowIfNull(fields);
         Native.Check(Native.trunkdb_index_drop(Database.Handle, Name, Fields(fields), out var dropped));
@@ -286,7 +286,7 @@ public sealed class Collection<T> : CollectionView<T>
     /// <summary>Drops the collection, its documents and indexes; false if it isn't there.</summary>
     public bool Drop() => Database.DropCollection(Name);
 
-    private static string Fields(IReadOnlyList<string> fields) => JsonSerializer.Serialize(fields);
+    private static string Fields(IReadOnlyList<IndexField> fields) => JsonSerializer.Serialize(fields);
 
     private DocId IdOf(T document) => id?.Get?.Invoke(document!) is DocId given ? given : default;
 

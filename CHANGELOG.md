@@ -1626,6 +1626,20 @@ limit, batches and a write-ahead log. Since then:
     letters too, so `Übung` sorts with `u`. The rules are trunkdb's own
     tables (Unicode 16), `contains` goes by them as well: it finds a
     Greek word ending in a sigma within a longer one, which it missed.
-    Read from documents; an index on a fold is step 2. C#, Python and the
+    Read from documents; item 185 adds indexes. C#, Python and the
     command have both through the text. Calls that pass a path as a
     string read as before.
+185. **An index on text without case or accents** (§215, step 2 of
+    §214): `ensure_index(nocase("email"))`, unique so that no address is
+    there twice whatever its case, and `ensure_index(("country",
+    noaccent("name")))`, a tuple where only some fields have a fold. It
+    serves the conditions and sorts of the same fold: a sorted page of 20
+    out of 100,000 takes 0.015 ms where it took 50. File format 18, which
+    0.43.0 refuses; files at 6 to 17 open as they are. Exports are
+    version 5, with `{"nocase": "email"}` for such a field; 1 to 4 import
+    as before. `use index nocase(email)` in a filter, `trunkdb index …
+    add 'nocase(email)'`, `IndexField.NoCase` in C#, `trunkdb.nocase` in
+    Python, `{"nocase": "email"}` in the C ABI, whose functions are the
+    same. **Breaking at compile time:** `IndexInfo::fields()` and
+    `IndexStats::fields` hold `Field`s, not strings, in Rust and in C#;
+    a field without a fold still equals its name.

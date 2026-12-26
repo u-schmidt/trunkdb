@@ -21,7 +21,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::str::FromStr;
 use trunkdb::query::{BindError, Filter, Params, ParseFilterError, Template};
-use trunkdb::{Database, Document, OpenOptions};
+use trunkdb::{Database, Document, Field, OpenOptions, noaccent, nocase};
 
 const USAGE: &str = "\
 usage: trunkdb <command> <file> [argument]
@@ -129,7 +129,9 @@ writing (each command is one atomic batch; the file must exist but for insert --
                               --dry-run says what it would do
   index  <file> <collection> add <field>... [--unique] [--sparse]
   index  <file> <collection> drop <field>...
-                              an index on one field, or on several in order
+                              an index on one field, or on several in
+                              order; 'nocase(name)' or 'noaccent(name)' for
+                              text without its case, or case and accents
   drop   <file> <collection>  the collection, its documents and indexes
 
 update and delete refuse to change every document of a collection unless
@@ -1848,11 +1850,34 @@ fn batch(file: &str, args: &[&str], values: &Given) -> Outcome {
 }
 
 /// An index's fields as `info` names them: `status`, `(team, email)`.
-fn index_name(fields: &[&str]) -> String {
-    match fields {
-        [one] => one.to_string(),
+fn index_name(fields: &[Field]) -> String {
+    let names: Vec<String> = fields.iter().map(Field::to_string).collect();
+    match &names[..] {
+        [one] => one.clone(),
         many => format!("({})", many.join(", ")),
     }
+}
+
+/// An index's fields as given on the command line: paths, and
+/// `nocase(path)` or `noaccent(path)` for one in a fold (SPEC §215.6). A
+/// field whose own name reads so can't be named here.
+fn index_fields(args: &[&str]) -> Vec<Field> {
+    let within = |arg: &str, fold: &str| {
+        let path = arg
+            .strip_prefix(fold)?
+            .strip_prefix('(')?
+            .strip_suffix(')')?;
+        Some(path.to_string())
+    };
+    (args.iter())
+        .map(
+            |arg| match (within(arg, "nocase"), within(arg, "noaccent")) {
+                (Some(path), _) => nocase(path),
+                (_, Some(path)) => noaccent(path),
+                _ => (*arg).into(),
+            },
+        )
+        .collect()
 }
 
 /// `trunkdb index … add` (SPEC §156): an index made, over the documents
@@ -1865,6 +1890,7 @@ fn index_add(file: &str, collection: &str, args: &[&str]) -> Outcome {
     if fields.is_empty() {
         return misused("index add takes the fields to index, one or more");
     }
+    let fields = index_fields(&fields);
     let db = existing(file)?;
     if !has_collection(&db, collection)? {
         return Err(format!("{collection}: no such collection"));
@@ -1897,6 +1923,7 @@ fn index_drop(file: &str, collection: &str, args: &[&str]) -> Outcome {
     if fields.is_empty() {
         return misused("index drop takes the fields of the index, one or more");
     }
+    let fields = index_fields(&fields);
     let db = existing(file)?;
     if !has_collection(&db, collection)? {
         return Err(format!("{collection}: no such collection"));

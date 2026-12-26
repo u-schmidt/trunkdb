@@ -70,6 +70,8 @@ _ValueIn: TypeAlias = (
 """A value trunkdb takes: a list or a tuple for an array."""
 
 _Document: TypeAlias = dict[str, _Value]
+# A path, or `nocase(path)` or `noaccent(path)`.
+_Field: TypeAlias = str | Mapping[str, str]
 _Params: TypeAlias = Mapping[str, _ValueIn] | None
 _Path: TypeAlias = str | os.PathLike[str]
 
@@ -174,9 +176,9 @@ class Collection:
         self, filter: str, aggregate: str, params: _Params = None
     ) -> LiveAggregate: ...
     def ensure_index(
-        self, fields: str | Sequence[str], *, unique: bool = False, sparse: bool = False
+        self, fields: _Field | Sequence[_Field], *, unique: bool = False, sparse: bool = False
     ) -> bool: ...
-    def drop_index(self, fields: str | Sequence[str]) -> bool: ...
+    def drop_index(self, fields: _Field | Sequence[_Field]) -> bool: ...
     def indexes(self) -> list[dict[str, Any]]: ...
     def drop(self) -> bool: ...
 

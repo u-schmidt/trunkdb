@@ -12,6 +12,7 @@ Documents are dicts of Python's own types; ids are `DocId`; the texts
 (filters, aggregates) are trunkdb's own, as the command takes them.
 """
 
+from ._fields import noaccent, nocase
 from ._live import (
     Change,
     ChangeKind,
@@ -88,6 +89,8 @@ __all__ = [
     "UpdateError",
     "Upserted",
     "View",
+    "noaccent",
+    "nocase",
     "open",
     "version",
 ]

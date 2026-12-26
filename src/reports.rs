@@ -9,6 +9,7 @@ use crate::check::{CheckReport, FileInfo};
 use crate::collection::Upserted;
 use crate::compact::Compacted;
 use crate::document::{DocId, Document};
+use crate::fold::{Field, Fold};
 use crate::map::Map;
 use crate::stats::{IndexStats, Stats};
 use crate::{IndexInfo, OpenInfo, Release, Summary, Written};
@@ -72,13 +73,25 @@ impl Summary {
     }
 }
 
+/// An index's fields: each its path, or, in a fold, `{"nocase": path}`,
+/// as an export has it (SPEC §215.6).
+fn index_fields(fields: &[Field]) -> Document {
+    let one = |field: &Field| {
+        let path = Document::String(field.path.clone());
+        match field.fold {
+            None => path,
+            Some(fold) => object([(Fold::name(fold), path)]),
+        }
+    };
+    Document::Array(fields.iter().map(one).collect())
+}
+
 impl IndexInfo {
     /// Its fields, and whether it is unique and sparse, as `trunkdb info
     /// --json` lists an index (SPEC §155, §198).
     pub fn to_document(&self) -> Document {
-        let fields: Vec<String> = self.fields().iter().map(|f| f.to_string()).collect();
         object([
-            ("fields", strings(&fields)),
+            ("fields", index_fields(self.fields())),
             ("unique", Document::Bool(self.is_unique())),
             ("sparse", Document::Bool(self.is_sparse())),
         ])
@@ -148,7 +161,7 @@ impl IndexStats {
     /// An index's entries, pages, depth and key bytes (SPEC §198).
     pub fn to_document(&self) -> Document {
         object([
-            ("fields", strings(&self.fields)),
+            ("fields", index_fields(&self.fields)),
             ("unique", Document::Bool(self.unique)),
             ("sparse", Document::Bool(self.sparse)),
             ("entries", int(self.entries)),

@@ -26,20 +26,45 @@ const MAX_SNAPSHOTS: usize = 2;
 const COLLECTION: &str = "docs";
 
 /// The indexes a program can make, each plain or sparse, unique or not
-/// (SPEC §105.2, §119).
-const INDEXES: [&[&str]; 9] = [
-    &["a"],
-    &["b"],
-    &["o.p"],
-    &["tags[*]"],
-    &["tags[*].k"],
-    &["a", "b"],
-    &["b", "a"],
-    &["a", "o.p", "c"],
+/// (SPEC §105.2, §119), some on fields in a fold (SPEC §215).
+const INDEXES: [&[Key]; 16] = [
+    &[plain("a")],
+    &[plain("b")],
+    &[plain("o.p")],
+    &[plain("tags[*]")],
+    &[plain("tags[*].k")],
+    &[plain("a"), plain("b")],
+    &[plain("b"), plain("a")],
+    &[plain("a"), plain("o.p"), plain("c")],
     // `aa` before `a`: a name and its prefix in one entry's document
     // (SPEC §102.3).
-    &["aa", "a"],
+    &[plain("aa"), plain("a")],
+    &[case("a")],
+    &[accent("b")],
+    &[case("tags[*]")],
+    &[plain("b"), accent("a")],
+    &[case("a"), plain("o.p"), case("c")],
+    // One path twice: in a fold and without, and in both folds.
+    &[case("a"), plain("a")],
+    &[accent("a"), case("a"), plain("b")],
 ];
+
+const fn plain(path: &'static str) -> Key {
+    (path, None)
+}
+
+const fn case(path: &'static str) -> Key {
+    (path, Some(Fold::Case))
+}
+
+const fn accent(path: &'static str) -> Key {
+    (path, Some(Fold::Accent))
+}
+
+/// The fields of index `at`, as the library takes them.
+fn index_fields(at: usize) -> Vec<Field> {
+    INDEXES[at].iter().copied().map(field).collect()
+}
 /// Paths conditions compare: the documents' fields, an element of
 /// `tags`, `_id`, and one nothing has.
 const PATHS: [&str; 11] = [
@@ -654,11 +679,17 @@ impl Run<'_> {
             let n = [400, 990, 1100][self.program.below(3)];
             let ends = [8, 256][self.program.below(2)];
             let end = self.program.below(ends);
-            return Document::String("y".repeat(n) + &end.to_string());
+            // Now and then in capitals, which a fold makes the same.
+            let letter = ["y", "y", "y", "Y"][self.program.below(4)];
+            return Document::String(letter.repeat(n) + &end.to_string());
         }
         match self.program.below(7) {
             0 | 1 => Document::Int(self.program.below(8) as i64),
-            2 | 3 => Document::String(format!("s{}", self.program.below(8))),
+            2 | 3 => {
+                // Equal in a fold, or not at all (SPEC §214).
+                let letter = ["s", "s", "S", "ś"][self.program.below(4)];
+                Document::String(format!("{letter}{}", self.program.below(8)))
+            }
             _ => self.pool[self.program.below(self.pool.len())].clone(),
         }
     }
@@ -974,50 +1005,52 @@ impl Run<'_> {
         let fields = INDEXES[index];
         let fixed = self.program.below(fields.len() + 1);
         let mut conditions = Vec::new();
-        for field in &fields[..fixed] {
-            let value = self.value_for(field);
-            conditions.push(Condition::eq(*field, value));
+        for key in &fields[..fixed] {
+            let value = self.value_for(key.0);
+            conditions.push(Condition::eq(field(*key), value));
         }
         // Ranges on the field after the fixed ones, and now and then on
         // the one after that too, which the first range leaves unordered.
         let ranged = 1 + usize::from(self.program.one_in(2));
-        for next in fields.iter().skip(fixed).take(ranged) {
+        for &(next, fold) in fields.iter().skip(fixed).take(ranged) {
+            let on = || field((next, fold));
             // Strictly between two stored values, now and then: where a
             // range's bounds meet runs of their own values (SPEC §104.4).
             if !next.contains(['.', '[']) && self.program.one_in(3) {
                 let (x, y) = (self.value_for(next), self.value_for(next));
-                let y_above = Condition::gt(*next, x.clone()).matches(&object([(next, y.clone())]));
+                let y_above = Condition::gt(on(), x.clone()).matches(&object([(next, y.clone())]));
                 let (low, high) = if y_above { (x, y) } else { (y, x) };
-                conditions.push(Condition::gt(*next, low));
-                conditions.push(Condition::lt(*next, high));
+                conditions.push(Condition::gt(on(), low));
+                conditions.push(Condition::lt(on(), high));
                 continue;
             }
             for _ in 0..self.program.below(3) {
                 let op = [Op::Gt, Op::Gte, Op::Lt, Op::Lte][self.program.below(4)].clone();
                 let value = self.value_for(next);
-                conditions.push(Condition::compare(*next, op, value));
+                conditions.push(Condition::compare(on(), op, value));
             }
         }
-        let field = fields[self.program.below(fields.len())];
+        let key = fields[self.program.below(fields.len())];
+        let on = || field(key);
         match self.program.below(6) {
             0 => {
-                let value = self.value_for(field);
-                conditions.push(Condition::ne(field, value));
+                let value = self.value_for(key.0);
+                conditions.push(Condition::ne(on(), value));
             }
             1 => {
-                let needle = match self.value_for(field) {
+                let needle = match self.value_for(key.0) {
                     Document::String(s) => s.chars().skip(self.program.below(3)).take(4).collect(),
                     _ => "s".to_string(),
                 };
-                conditions.push(Condition::contains(field, needle));
+                conditions.push(Condition::contains(on(), needle));
             }
             2 => {
-                let (x, y) = (self.value_for(field), self.value_for(field));
-                conditions.push(Condition::eq(field, x) | Condition::lt(field, y));
+                let (x, y) = (self.value_for(key.0), self.value_for(key.0));
+                conditions.push(Condition::eq(on(), x) | Condition::lt(on(), y));
             }
             3 => {
-                let value = self.value_for(field);
-                conditions.push(!Condition::gte(field, value));
+                let value = self.value_for(key.0);
+                conditions.push(!Condition::gte(on(), value));
             }
             _ => {}
         }
@@ -1032,8 +1065,12 @@ impl Run<'_> {
             1 => vec![(("_id", None), order)],
             2 => fields
                 .iter()
-                .filter(|f| !f.contains("[*]"))
-                .map(|f| ((*f, self.fold()), order))
+                .filter(|(path, _)| !path.contains("[*]"))
+                // The index's own order, but for one key in four.
+                .map(|&(path, fold)| match self.program.one_in(4) {
+                    true => ((path, self.fold()), order),
+                    false => ((path, fold), order),
+                })
                 .collect(),
             _ => {
                 let key = SORT_KEYS[self.program.below(SORT_KEYS.len())];
@@ -1065,10 +1102,13 @@ impl Run<'_> {
     /// What a read selects, half the time (SPEC §106): some of `index`'s
     /// fields, whose entries may answer it (§106.5), or any of
     /// `SELECTED`.
-    fn selection(&mut self, index: Option<&'static [&'static str]>) -> Option<Vec<&'static str>> {
+    fn selection(&mut self, index: Option<&'static [Key]>) -> Option<Vec<&'static str>> {
         match (self.program.below(4), index) {
             (0 | 1, _) => None,
-            (2, Some(fields)) => Some(fields[..1 + self.program.below(fields.len())].to_vec()),
+            (2, Some(fields)) => {
+                let some = &fields[..1 + self.program.below(fields.len())];
+                Some(some.iter().map(|(path, _)| *path).collect())
+            }
             _ => Some(
                 (0..self.program.below(4))
                     .map(|_| SELECTED[self.program.below(SELECTED.len())])
@@ -1108,7 +1148,7 @@ impl Run<'_> {
                 let index = *self.indexes.keys().nth(at).expect("in range");
                 INDEXES[index]
                     .iter()
-                    .copied()
+                    .map(|(path, _)| *path)
                     .filter(|f| !f.contains('['))
                     .collect()
             }
@@ -1296,7 +1336,9 @@ impl Run<'_> {
         if self.program.one_in(3) {
             options = options.unique();
         }
-        let made = self.docs().ensure_index_with(INDEXES[at], options.clone());
+        let made = self
+            .docs()
+            .ensure_index_with(index_fields(at), options.clone());
         // Over documents that hold a duplicate, a unique index is refused
         // and nothing is made (SPEC §33.2).
         let duplicates = options.is_unique()
@@ -1317,12 +1359,7 @@ impl Run<'_> {
                 self.at(),
                 INDEXES[at]
             );
-            let fields = |info: &trunkdb::IndexInfo| {
-                info.fields()
-                    .iter()
-                    .map(String::as_str)
-                    .eq(INDEXES[at].iter().copied())
-            };
+            let fields = |info: &trunkdb::IndexInfo| info.fields() == index_fields(at);
             assert!(
                 !self.docs().indexes().unwrap().iter().any(fields),
                 "{}: a refused unique {:?} was made",
@@ -1347,7 +1384,7 @@ impl Run<'_> {
             return;
         };
         assert!(
-            self.docs().drop_index(INDEXES[at]).unwrap(),
+            self.docs().drop_index(index_fields(at)).unwrap(),
             "{}",
             self.at()
         );
@@ -1911,11 +1948,11 @@ impl Run<'_> {
     ) -> Vec<DocId> {
         let fields = INDEXES[at];
         let tuples: Vec<Vec<Document>> = match fields {
-            [one] => values_at(doc, one).into_iter().map(|v| vec![v]).collect(),
+            [(one, _)] => values_at(doc, one).into_iter().map(|v| vec![v]).collect(),
             many => vec![
                 many.iter()
-                    .map(|field| {
-                        values_at(doc, field)
+                    .map(|(path, _)| {
+                        values_at(doc, path)
                             .into_iter()
                             .next()
                             .unwrap_or(Document::Null)
@@ -1934,7 +1971,7 @@ impl Run<'_> {
                 continue;
             }
             let filter = (fields.iter().zip(tuple))
-                .fold(Filter::new(), |f, (field, value)| f.eq(*field, value));
+                .fold(Filter::new(), |f, (key, value)| f.eq(field(*key), value));
             let others = model.values().filter(|other| id_of(other) != id).cloned();
             colliding.extend(filter.apply(others).iter().map(id_of));
         }
@@ -1949,7 +1986,7 @@ impl Run<'_> {
             .filter(|(_, options)| options.is_unique())
             .map(|(&at, options)| {
                 let values = |d: &Document| -> Vec<Vec<Document>> {
-                    INDEXES[at].iter().map(|f| values_at(d, f)).collect()
+                    INDEXES[at].iter().map(|(f, _)| values_at(d, f)).collect()
                 };
                 format!(
                     "{:?} ({options:?}): {:?} against {:?}",
@@ -2491,18 +2528,20 @@ impl Run<'_> {
             return;
         }
         let other = &run.alternatives[self.program.below(run.alternatives.len())];
-        let name = |fields: &[&str]| match fields {
+        let name = |fields: &[Field]| match fields {
             [one] => one.to_string(),
-            several => format!("({})", several.join(", ")),
-        };
-        let index = |field: &str| -> Option<Vec<&'static str>> {
-            if field == "_id" {
-                return Some(vec!["_id"]);
+            several => {
+                let several: Vec<String> = several.iter().map(Field::to_string).collect();
+                format!("({})", several.join(", "))
             }
-            INDEXES
-                .iter()
-                .find(|f| name(f) == field)
-                .map(|f| f.to_vec())
+        };
+        let index = |named: &str| -> Option<Vec<Field>> {
+            if named == "_id" {
+                return Some(vec!["_id".into()]);
+            }
+            (0..INDEXES.len())
+                .map(index_fields)
+                .find(|f| name(f) == named)
         };
         let hinted = match &other.plan {
             QueryPlan::Scan => filter.clone().no_index(),
@@ -2564,7 +2603,7 @@ impl Run<'_> {
         let hint = |filter: Filter| match choice {
             0 => filter.no_index(),
             1 => filter.use_index("_id"),
-            at => filter.use_index(INDEXES[at - 2]),
+            at => filter.use_index(index_fields(at - 2)),
         };
         let hinted = hint(query.filter());
         let text = hinted.to_string();

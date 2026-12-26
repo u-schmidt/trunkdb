@@ -5,7 +5,7 @@ pub use crate::aggregate::{Aggregate, UnnamedColumn};
 use crate::catalog::IndexMeta;
 use crate::document::{DocId, Document, ID_FIELD};
 pub use crate::explain::{Alternative, EntryCount, ExecutionStats, Explained, IndexRead, SortWork};
-use crate::fold::{Field, Fold};
+use crate::fold::{Field, FieldRef, Fold};
 use crate::index::{KeyRange, key};
 use crate::map::Map;
 use crate::path::Path;
@@ -906,6 +906,14 @@ pub(crate) struct Sort {
 }
 
 impl Sort {
+    /// The field, and the fold it's sorted in.
+    fn by(&self) -> FieldRef<'_> {
+        FieldRef {
+            path: &self.field,
+            fold: self.fold,
+        }
+    }
+
     /// `doc`'s value at `path`, this key's, as it sorts: folded, where
     /// the key has a fold.
     fn value<'a>(&self, path: &Path, doc: &'a Document) -> Cow<'a, Document> {
@@ -989,7 +997,7 @@ pub struct Filter {
 pub(crate) enum Hint {
     /// The index on these fields, as `ensure_index` takes them; `["_id"]`
     /// for the primary index.
-    Index(Vec<String>),
+    Index(Vec<Field>),
     /// No index: every document is read.
     NoIndex,
 }
@@ -1518,7 +1526,7 @@ impl Filter {
         match &self.hint {
             None => true,
             Some(Hint::NoIndex) => false,
-            Some(Hint::Index(fields)) => fields.len() == 1 && fields[0] == ID_FIELD,
+            Some(Hint::Index(fields)) => fields.len() == 1 && fields[0] == *ID_FIELD,
         }
     }
 
@@ -1526,10 +1534,7 @@ impl Filter {
     /// `None` without one, or for `no_index`.
     pub(crate) fn hinted_index(&self) -> Option<String> {
         match &self.hint {
-            Some(Hint::Index(fields)) => Some(match &fields[..] {
-                [single] => single.clone(),
-                fields => format!("({})", fields.join(", ")),
-            }),
+            Some(Hint::Index(fields)) => Some(crate::fold::names(fields)),
             _ => None,
         }
     }
@@ -1665,35 +1670,39 @@ impl Filter {
     /// look into arrays. Then `Some`: which of `fields` it names, whose
     /// values must be exact for an entry to decide. A filter without
     /// conditions (or sort) names none.
-    pub(crate) fn covered_by(&self, fields: &[String], sort: bool) -> Option<Vec<bool>> {
+    ///
+    /// A field in a fold is told by the index's field in the same fold, or
+    /// by its plain one, whose value folds as a document's does (§214.7);
+    /// a plain field never by one in a fold, which lost the value (SPEC
+    /// §215.3). At most one of `fields` is named for each path, since the
+    /// document made of an entry has one place for it: `None` where one
+    /// can't tell all that is asked of the path.
+    pub(crate) fn covered_by(&self, fields: &[Field], sort: bool) -> Option<Vec<bool>> {
         // A key of the application's is computed from a document, never
         // from an entry (SPEC §154): the entries may still reject.
         if sort && self.by_key.is_some() {
             return None;
         }
-        let mut named = vec![false; fields.len()];
-        let mut name = |path: &str| {
-            if path == ID_FIELD {
-                return Some(());
-            }
-            let at = fields.iter().position(|field| field == path)?;
-            named[at] = true;
-            Some(())
-        };
-        fn of(condition: &Condition, name: &mut impl FnMut(&str) -> Option<()>) -> Option<()> {
+        let mut asked: Vec<FieldRef> = Vec::new();
+        fn of<'c>(condition: &'c Condition, asked: &mut Vec<FieldRef<'c>>) -> Option<()> {
             match condition {
-                // Through a fold too (SPEC §214.7): the entry has the
-                // value itself, folded as a document's is.
-                Condition::Compare { field, .. } | Condition::Folded { field, .. } => name(field),
+                Condition::Compare { field, .. } => asked.push(FieldRef {
+                    path: field,
+                    fold: None,
+                }),
+                Condition::Folded { field, fold, .. } => asked.push(FieldRef {
+                    path: field,
+                    fold: Some(*fold),
+                }),
                 Condition::All(conditions) | Condition::Any(conditions) => {
-                    conditions.iter().try_for_each(|c| of(c, name))
+                    conditions.iter().try_for_each(|c| of(c, asked))?
                 }
-                Condition::Not(condition) => of(condition, name),
+                Condition::Not(condition) => of(condition, asked)?,
                 // A closure is called on a document, never on an entry
                 // (SPEC §136.4). A kind isn't decided on one (§159.2), nor
                 // a regex (§169.3).
                 #[cfg(feature = "regex")]
-                Condition::Regex { .. } => None,
+                Condition::Regex { .. } => return None,
                 // A read compares with the time it took (SPEC §203); one
                 // that didn't take it decides on documents.
                 Condition::AgainstNow { .. }
@@ -1701,16 +1710,25 @@ impl Filter {
                 | Condition::IsKind { .. }
                 | Condition::Size { .. }
                 | Condition::ElemMatch { .. }
-                | Condition::Custom(_) => None,
+                | Condition::Custom(_) => return None,
             }
+            Some(())
         }
         for condition in &self.conditions {
-            of(condition, &mut name)?;
+            of(condition, &mut asked)?;
         }
         if sort {
-            for key in &self.sort {
-                name(&key.field)?;
-            }
+            asked.extend(self.sort.iter().map(Sort::by));
+        }
+        asked.retain(|field| field.path != ID_FIELD);
+        let mut named = vec![false; fields.len()];
+        for one in &asked {
+            // The field in the fold, if that is all that's asked of the
+            // path; else the plain one, which tells everything.
+            let alone = (asked.iter()).all(|other| other.path != one.path || other == one);
+            let at = (fields.iter().position(|field| alone && *field == *one))
+                .or_else(|| fields.iter().position(|field| *field == *one.path))?;
+            named[at] = true;
         }
         Some(named)
     }
@@ -1980,7 +1998,9 @@ fn bounds_for_all<'a>(
     for (i, condition) in conditions.iter().enumerate() {
         match comparison(condition) {
             Some((field, ..)) => {
-                let Some(index) = indexes.iter().find(|index| index.single() == Some(field)) else {
+                let Some(index) =
+                    (indexes.iter()).find(|i| i.single().is_some_and(|f| *f == field))
+                else {
                     continue;
                 };
                 // Each field once, at its first comparison.
@@ -2003,7 +2023,7 @@ fn bounds_for_all<'a>(
                     })
                     .collect();
                 let by_value = on_field.iter().any(|(eq, ..)| *eq);
-                if is_multi(field) && !on_field.is_empty() {
+                if is_multi(field.path) && !on_field.is_empty() {
                     // Different elements may meet different comparisons —
                     // `tags[*] > 5 AND tags[*] < 3` holds for `[1, 10]` —
                     // so their ranges can't be intersected (SPEC §42.3).
@@ -2058,7 +2078,9 @@ fn bounds_for<'a>(
     ids: bool,
 ) -> Option<Bounds<'a>> {
     match condition {
-        Condition::Compare { .. } => bounds_for_all(std::slice::from_ref(condition), indexes, ids),
+        Condition::Compare { .. } | Condition::Folded { .. } => {
+            bounds_for_all(std::slice::from_ref(condition), indexes, ids)
+        }
         // As the `starts with` of its fixed text, if it has one (§169.3):
         // then `bounds_for_all` reads it as a comparison, never back here.
         #[cfg(feature = "regex")]
@@ -2094,9 +2116,7 @@ fn bounds_for<'a>(
         // Nothing tells what a closure lets through (SPEC §136.4). A
         // comparison with the clock bounds a read once it took the time
         // (SPEC §203), as a comparison with a date-time.
-        // No index is on a fold yet (SPEC §214.9, step 2).
         Condition::Not(_)
-        | Condition::Folded { .. }
         | Condition::AgainstNow { .. }
         | Condition::Exists { .. }
         | Condition::IsKind { .. }
@@ -2194,21 +2214,54 @@ fn rules_out_null(op: &Op, value: &Document) -> bool {
 }
 
 /// `condition` as a comparison an index can read, its field, its `Op`
-/// and its value: a `Compare` as it is, and a regex with a fixed prefix
-/// as the `starts with` it implies (SPEC §169.3), which every string it
-/// matches meets. The range read holds what the regex can match; the
+/// and its value: a `Compare` as it is, one in a fold with the value in
+/// that fold, as the index's keys have it (SPEC §215.3), and a regex with
+/// a fixed prefix as the `starts with` it implies (SPEC §169.3), which
+/// every string it matches meets. The range read holds what the regex can match; the
 /// regex itself is still checked on every document found. `None` for
 /// anything else.
-fn comparison(condition: &Condition) -> Option<(&str, &Op, std::borrow::Cow<'_, Document>)> {
+fn comparison(condition: &Condition) -> Option<(FieldRef<'_>, &Op, Cow<'_, Document>)> {
     match condition {
-        Condition::Compare { field, op, value } => {
-            Some((field, op, std::borrow::Cow::Borrowed(value)))
+        Condition::Compare { field, op, value } => Some((
+            FieldRef {
+                path: field,
+                fold: None,
+            },
+            op,
+            Cow::Borrowed(value),
+        )),
+        Condition::Folded {
+            field,
+            fold,
+            op,
+            value,
+        } => {
+            let field = FieldRef {
+                path: field,
+                fold: Some(*fold),
+            };
+            Some((field, op, fold.value(value)))
         }
         #[cfg(feature = "regex")]
         Condition::Regex { field, regex } => {
             let prefix = Document::String(regex.prefix()?.to_string());
-            Some((field, &Op::StartsWith, std::borrow::Cow::Owned(prefix)))
+            Some((
+                FieldRef {
+                    path: field,
+                    fold: None,
+                },
+                &Op::StartsWith,
+                Cow::Owned(prefix),
+            ))
         }
+        _ => None,
+    }
+}
+
+/// The field and the value of an `Eq`, as `comparison` gives them.
+fn equality(condition: &Condition) -> Option<(FieldRef<'_>, Cow<'_, Document>)> {
+    match comparison(condition)? {
+        (field, Op::Eq, value) => Some((field, value)),
         _ => None,
     }
 }
@@ -2216,7 +2269,8 @@ fn comparison(condition: &Condition) -> Option<(&str, &Op, std::borrow::Cow<'_, 
 /// Whether `conditions`, all holding, keep out every document a sparse
 /// `index` has no entry for: one of them compares one of its fields in a
 /// way null fails. On one field without `[*]`, that makes its value not
-/// null; on several, not null in all of them. An AND inside them holds
+/// null; on several, not null in all of them. In a fold or not: a fold
+/// leaves null null, and nothing else becomes it. An AND inside them holds
 /// whole, so its conditions count as theirs; an OR rules it out where
 /// every branch does, so an OR of one branch as that branch. So a filter
 /// and its text, read back flat, are offered the same indexes.
@@ -2228,7 +2282,7 @@ fn excludes_null(index: &IndexMeta, conditions: &[Condition]) -> bool {
             (branches.iter()).all(|b| excludes_null(index, std::slice::from_ref(b)))
         }
         (_, Some((field, op, value))) => {
-            index.fields.iter().any(|f| f == field) && rules_out_null(op, &value)
+            index.fields.iter().any(|f| f.path == field.path) && rules_out_null(op, &value)
         }
         _ => false,
     })
@@ -2328,7 +2382,7 @@ fn in_bounds<'a>(
 /// its `Eq`. `None` for anything else, or if a value has no key.
 fn in_values<'c>(
     condition: &'c Condition,
-    field: &str,
+    field: &Field,
     fields: usize,
 ) -> Option<Vec<(Vec<u8>, &'c Condition)>> {
     let Condition::Any(branches) = condition else {
@@ -2338,13 +2392,9 @@ fn in_values<'c>(
         return None;
     }
     (branches.iter())
-        .map(|branch| match branch {
-            Condition::Compare {
-                field: f,
-                op: Op::Eq,
-                value,
-            } if f == field => Some((key::range_for_in(&Op::Eq, value, fields)?.start, branch)),
-            _ => None,
+        .map(|branch| {
+            let (_, value) = equality(branch).filter(|(f, _)| *field == *f)?;
+            Some((key::range_for_in(&Op::Eq, &value, fields)?.start, branch))
         })
         .collect()
 }
@@ -2372,13 +2422,9 @@ fn equal_prefix_from(
     let mut by = Vec::new();
     let mut fixed = 0;
     for field in index.fields.iter().take(max).skip(from) {
-        let equal = conditions.iter().find_map(|c| match c {
-            Condition::Compare {
-                field: f,
-                op: Op::Eq,
-                value,
-            } if f == field => Some((key::range_for_in(&Op::Eq, value, index.fields.len())?, c)),
-            _ => None,
+        let equal = conditions.iter().find_map(|c| {
+            let (_, value) = equality(c).filter(|(f, _)| *field == *f)?;
+            Some((key::range_for_in(&Op::Eq, &value, index.fields.len())?, c))
         });
         match equal {
             Some((range, condition)) => {
@@ -2397,14 +2443,14 @@ fn equal_prefix_from(
 fn field_range(
     index: &IndexMeta,
     conditions: &[Condition],
-    field: &str,
+    field: &Field,
 ) -> Option<(KeyRange, Vec<Condition>)> {
     let (ranges, by): (Vec<KeyRange>, Vec<Condition>) = conditions
         .iter()
         .filter_map(|c| {
             let (f, op, value) = comparison(c)?;
             let range = key::range_for_in(op, &value, index.fields.len());
-            (f == field).then(|| Some((range?, c.clone())))?
+            (*field == f).then(|| Some((range?, c.clone())))?
         })
         .unzip();
     Some((ranges.into_iter().reduce(KeyRange::intersect)?, by))
@@ -2492,26 +2538,23 @@ impl Filter {
         let indexes = self.offered(indexes);
         let sort = self.sort.first()?;
         self.limit?;
-        if sort.fold.is_some() {
-            return None; // no index is on a fold yet (SPEC §214.9, step 2)
-        }
         if self.ids().is_some() {
             return None; // a few documents by id beat any walk (SPEC §61)
         }
-        if sort.field == ID_FIELD {
+        if sort.field == ID_FIELD && sort.fold.is_none() {
             return self.id_order(indexes);
         }
         let mut best: Option<Walk> = None;
         for index in indexes {
             // A multikey index holds a document once per element, in
             // element order: no order of documents (SPEC §42.3).
-            if index.single().is_some_and(is_multi) {
+            if index.single().is_some_and(|f| is_multi(&f.path)) {
                 continue;
             }
             if index.sparse && !excludes_null(index, &self.conditions) {
                 continue;
             }
-            let Some(at) = index.fields.iter().position(|f| *f == sort.field) else {
+            let Some(at) = index.fields.iter().position(|f| *f == sort.by()) else {
                 continue;
             };
             let (prefix, equal, fixing) = equal_prefix(index, &self.conditions, at);
@@ -2522,9 +2565,7 @@ impl Filter {
                 .sort
                 .iter()
                 .zip(&index.fields[at..])
-                .take_while(|(key, field)| {
-                    key.fold.is_none() && key.field == **field && key.order == sort.order
-                })
+                .take_while(|(key, field)| **field == key.by() && key.order == sort.order)
                 .count();
             let better =
                 |(.., fixed, most): &(_, _, _, usize, usize)| (at, served) > (*fixed, *most);
@@ -2533,13 +2574,14 @@ impl Filter {
             }
         }
         let (index, prefix, mut by, fixed, served) = best?;
-        if fixed == 0 && self.found_by_value(&sort.field, indexes) {
+        if fixed == 0 && self.found_by_value(sort.by(), indexes) {
             return None;
         }
-        let range = field_range(index, &self.conditions, &sort.field).map(|(range, on_sort)| {
-            by.extend(on_sort);
-            range
-        });
+        let range =
+            field_range(index, &self.conditions, &index.fields[fixed]).map(|(range, on_sort)| {
+                by.extend(on_sort);
+                range
+            });
         let range = match fixed {
             0 => range,
             _ => Some(range.map_or_else(|| KeyRange::prefixed(&prefix), |r| r.under(&prefix))),
@@ -2570,7 +2612,11 @@ impl Filter {
     /// sort.
     fn id_order<'a>(&self, indexes: &'a [IndexMeta]) -> Option<OrderedRead<'a>> {
         let (on_id, mut by) = self.on_id();
-        if !self.found_by_value(ID_FIELD, indexes) {
+        let by_id = FieldRef {
+            path: ID_FIELD,
+            fold: None,
+        };
+        if !self.found_by_value(by_id, indexes) {
             if !self.primary_offered() {
                 return None; // hinted to an index it can't walk (SPEC §132.2)
             }
@@ -2685,11 +2731,16 @@ impl Filter {
     /// documents by value — an `Eq` on an indexed field, or an OR of
     /// indexed branches: a few documents found so beat a walk in sort
     /// order (§34.2).
-    fn found_by_value(&self, sort_field: &str, indexes: &[IndexMeta]) -> bool {
+    fn found_by_value(&self, sort_field: FieldRef, indexes: &[IndexMeta]) -> bool {
         let others: Vec<Condition> = self
             .conditions
             .iter()
-            .filter(|c| !matches!(c, Condition::Compare { field, .. } if field == sort_field))
+            .filter(|c| match c {
+                Condition::Compare { .. } | Condition::Folded { .. } => {
+                    comparison(c).is_none_or(|(field, ..)| field != sort_field)
+                }
+                _ => true,
+            })
             .cloned()
             .collect();
         bounds_for_all(&others, indexes, self.primary_offered())
@@ -2758,7 +2809,7 @@ impl OrderedRead<'_> {
 /// does.
 pub(crate) struct Covering<'a> {
     /// The index's fields — none for the primary index.
-    fields: &'a [String],
+    fields: &'a [Field],
     /// Which of them the filter names (`Filter::covered_by`).
     named: Vec<bool>,
     /// Whether it names `_id`: without, the entry's document goes
@@ -2776,13 +2827,13 @@ impl<'a> Covering<'a> {
     /// one named field is inside another, `a` and `a.b`: one document
     /// can't hold both values as the key has them (§31).
     pub fn new(filter: &Filter, index: Option<&'a IndexMeta>, sort: bool) -> Option<Self> {
-        let fields: &[String] = index.map_or(&[], |index| &index.fields);
-        if fields.iter().any(|field| is_multi(field)) {
+        let fields: &[Field] = index.map_or(&[], |index| &index.fields);
+        if fields.iter().any(|field| is_multi(&field.path)) {
             return None;
         }
         let named = filter.covered_by(fields, sort)?;
-        let paths: Vec<&String> = (fields.iter().zip(&named))
-            .filter_map(|(field, named)| named.then_some(field))
+        let paths: Vec<&str> = (fields.iter().zip(&named))
+            .filter_map(|(field, named)| named.then_some(field.path.as_str()))
             .collect();
         let inside = |outer: &str, inner: &str| {
             inner.len() > outer.len()
@@ -2799,9 +2850,9 @@ impl<'a> Covering<'a> {
         Some(Covering::naming(fields, named, id))
     }
 
-    fn naming(fields: &'a [String], named: Vec<bool>, id: bool) -> Self {
+    fn naming(fields: &'a [Field], named: Vec<bool>, id: bool) -> Self {
         let paths = (fields.iter().zip(&named))
-            .map(|(field, named)| named.then(|| Path::new(field)))
+            .map(|(field, named)| named.then(|| Path::new(&field.path)))
             .collect();
         Covering {
             fields,
@@ -2816,12 +2867,16 @@ impl<'a> Covering<'a> {
     /// kept for a sort in memory, which reads nothing else.
     pub fn for_sort(self, filter: &Filter) -> Self {
         let sorts_by = |field: &str| filter.sort.iter().any(|key| key.field == field);
-        let named = self.fields.iter().map(|field| sorts_by(field)).collect();
+        // Those named already, one for a path (`covered_by`).
+        let named = (self.fields.iter().zip(&self.named))
+            .map(|(field, named)| *named && sorts_by(&field.path))
+            .collect();
         Covering::naming(self.fields, named, sorts_by(ID_FIELD))
     }
 
     /// The document `key` tells of: the named fields' values at their
-    /// paths, and `_id` if named. `None` if a named value isn't exact
+    /// paths, those of a field in a fold in that fold, which folding again
+    /// leaves as they are, and `_id` if named. `None` if a named value isn't exact
     /// (`key::decode_part`) — the document must be read — or the key is
     /// damaged.
     pub fn entry(&self, key: &[u8]) -> Option<Document> {
@@ -2886,7 +2941,7 @@ impl<'a> Covering<'a> {
     /// Entry after entry with `filter` (SPEC §101.2), on the bytes of
     /// its entries where they tell (§104).
     pub fn decider(self, filter: &'a Filter) -> Decider<'a> {
-        let on_bytes = EntryMatcher::new(filter, self.fields);
+        let on_bytes = EntryMatcher::new(filter, self.fields, &self.named);
         Decider {
             covering: self,
             matcher: filter.matcher(),
@@ -3008,7 +3063,7 @@ enum OnBytes<'f> {
     Compare {
         at: Option<usize>,
         op: &'f Op,
-        value: &'f Document,
+        value: Cow<'f, Document>,
         encoded: Option<Vec<u8>>,
     },
     All(Vec<OnBytes<'f>>),
@@ -3024,20 +3079,40 @@ enum OnBytes<'f> {
     Not(Box<OnBytes<'f>>),
 }
 
+/// The fields of an index the bytes of an entry are read by: those
+/// `Covering` names. A decision is taken again where the bytes of the
+/// named ones agree (`deciding_len`), so no other may have a part in it.
+#[derive(Clone, Copy)]
+struct Named<'i> {
+    fields: &'i [Field],
+    named: &'i [bool],
+}
+
+impl Named<'_> {
+    /// Where the value of `field` is, its fold applied. `None` for one in
+    /// a fold that a plain field tells (§214.7): its text has to be
+    /// folded, so its bytes don't.
+    fn at(&self, field: FieldRef) -> Option<usize> {
+        (self.fields.iter().zip(self.named)).position(|(f, named)| *named && *f == field)
+    }
+}
+
 impl<'f> EntryMatcher<'f> {
-    pub fn new(filter: &'f Filter, fields: &[String]) -> Self {
+    pub fn new(filter: &'f Filter, fields: &[Field], named: &[bool]) -> Self {
         let n = fields.len();
-        fn of<'f>(c: &'f Condition, fields: &[String]) -> Option<OnBytes<'f>> {
+        let fields = Named { fields, named };
+        fn of<'f>(c: &'f Condition, fields: Named) -> Option<OnBytes<'f>> {
             let all =
                 |cs: &'f [Condition]| cs.iter().map(|c| of(c, fields)).collect::<Option<Vec<_>>>();
             Some(match c {
-                Condition::Compare { field, op, value } => {
-                    let at = match field == ID_FIELD {
+                Condition::Compare { .. } | Condition::Folded { .. } => {
+                    let (field, op, value) = comparison(c)?;
+                    let at = match field.path == ID_FIELD {
                         true => None,
-                        false => Some(fields.iter().position(|f| f == field)?),
+                        false => Some(fields.at(field)?),
                     };
                     let encoded = match at {
-                        Some(_) => key::encode_for(value, fields.len()),
+                        Some(_) => key::encode_for(&value, fields.fields.len()),
                         None => None,
                     };
                     OnBytes::Compare {
@@ -3056,8 +3131,7 @@ impl<'f> EntryMatcher<'f> {
                 // The regex needs the whole string (SPEC §169.3).
                 #[cfg(feature = "regex")]
                 Condition::Regex { .. } => return None,
-                Condition::Folded { .. }
-                | Condition::AgainstNow { .. }
+                Condition::AgainstNow { .. }
                 | Condition::Exists { .. }
                 | Condition::IsKind { .. }
                 | Condition::Size { .. }
@@ -3114,7 +3188,7 @@ impl OnBytes<'_> {
                 encoded,
             } => {
                 let Some(at) = at else {
-                    let ord = match value {
+                    let ord = match &**value {
                         Document::Id(id) => Some(key::doc_id(entry.key).cmp(id)),
                         _ => None,
                     };
@@ -3129,7 +3203,7 @@ impl OnBytes<'_> {
                 }
                 if let Op::Contains = op {
                     // Case folding needs the text (SPEC §25).
-                    return match (key::is_string(part), value) {
+                    return match (key::is_string(part), &**value) {
                         (true, Document::String(_)) => None,
                         _ => Some(false),
                     };
@@ -3176,33 +3250,27 @@ impl OnBytes<'_> {
 /// An OR of `IN_SET_FROM` or more `Eq`s, all on one field of the index
 /// (`fields`) or all on the id, each value a scalar, as one `OnBytes`
 /// set (SPEC §213.4). `None` for anything else, checked branch by branch.
-fn in_on_bytes<'f>(branches: &'f [Condition], fields: &[String]) -> Option<OnBytes<'f>> {
+fn in_on_bytes<'f>(branches: &'f [Condition], fields: Named) -> Option<OnBytes<'f>> {
     if branches.len() < IN_SET_FROM {
         return None;
     }
-    let Some(Condition::Compare { field, .. }) = branches.first() else {
-        return None;
-    };
+    let (field, _) = equality(branches.first()?)?;
     let values = (branches.iter())
-        .map(|branch| match branch {
-            Condition::Compare {
-                field: f,
-                op: Op::Eq,
-                value,
-            } if f == field && !is_whole(value) => Some(value),
-            _ => None,
+        .map(|branch| {
+            let (f, value) = equality(branch)?;
+            (f == field && !is_whole(&value)).then_some(value)
         })
         .collect::<Option<Vec<_>>>()?;
-    if field == ID_FIELD {
+    if field.path == ID_FIELD {
         // A value that isn't an id orders against none (`ord` is `None`).
         return Some(OnBytes::IdIn(
-            values.into_iter().filter_map(Document::as_id).collect(),
+            values.iter().filter_map(|value| value.as_id()).collect(),
         ));
     }
-    let at = fields.iter().position(|f| f == field)?;
+    let at = fields.at(field)?;
     // A value with no key equals no key's part.
     let keys = (values.into_iter())
-        .filter_map(|value| key::encode_for(value, fields.len()))
+        .filter_map(|value| key::encode_for(&value, fields.fields.len()))
         .collect();
     Some(OnBytes::KeyIn { at, keys })
 }
@@ -4759,7 +4827,7 @@ mod tests {
 
     fn compound(fields: &[&str]) -> IndexMeta {
         IndexMeta {
-            fields: fields.iter().map(|f| f.to_string()).collect(),
+            fields: fields.iter().copied().map(Field::from).collect(),
             root: 1,
             unique: false,
             sparse: false,
@@ -4977,7 +5045,7 @@ mod tests {
         let indexes: [&[&str]; 5] = [&[], &["a"], &["o.p"], &["a", "b"], &["a", "o.p", "c"]];
         let (mut decided, mut asked) = (0, 0);
         for fields in indexes {
-            let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            let names: Vec<Field> = fields.iter().copied().map(Field::from).collect();
             for _ in 0..1500 {
                 let conditions = (0..1 + rng.below(2))
                     .map(|_| byte_condition(&mut rng, 3, fields, &values))
@@ -4986,7 +5054,7 @@ mod tests {
                     conditions,
                     ..Filter::default()
                 };
-                let on_bytes = EntryMatcher::new(&filter, &names);
+                let on_bytes = EntryMatcher::new(&filter, &names, &vec![true; names.len()]);
                 let matcher = filter.matcher();
                 for _ in 0..8 {
                     let at: Vec<Option<Document>> = (0..fields.len())
@@ -5049,7 +5117,7 @@ mod tests {
         let indexes: [&[&str]; 5] = [&[], &["a"], &["o.p"], &["a", "b"], &["a", "o.p", "c"]];
         let (mut sets, mut on_bytes_sets, mut held, mut checked) = (0, 0, 0, 0);
         for fields in indexes {
-            let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            let names: Vec<Field> = fields.iter().copied().map(Field::from).collect();
             for _ in 0..600 {
                 let field = match rng.below(fields.len() + 1) {
                     i if i < fields.len() => fields[i],
@@ -5075,8 +5143,8 @@ mod tests {
                 };
                 sets += usize::from(matches!(top[..], [Matcher::In { .. }]));
                 let (bytes_set, bytes_before) = (
-                    EntryMatcher::new(&as_set, &names),
-                    EntryMatcher::new(&one_by_one, &names),
+                    EntryMatcher::new(&as_set, &names, &vec![true; names.len()]),
+                    EntryMatcher::new(&one_by_one, &names, &vec![true; names.len()]),
                 );
                 on_bytes_sets += usize::from(matches!(
                     bytes_set.all.as_deref(),
@@ -5158,7 +5226,7 @@ mod tests {
             let values: Vec<Document> = encoded.iter().filter(|v| kind(v)).cloned().collect();
             let close =
                 |rng: &mut crate::testing::XorShift| values[rng.below(values.len())].clone();
-            let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            let names: Vec<Field> = fields.iter().copied().map(Field::from).collect();
             let mut entries: Vec<(Vec<u8>, Document)> = (0..400)
                 .filter_map(|i| {
                     let at = fields
@@ -5202,7 +5270,7 @@ mod tests {
                     conditions,
                     ..Filter::default()
                 };
-                let on_bytes = EntryMatcher::new(&filter, &names);
+                let on_bytes = EntryMatcher::new(&filter, &names, &vec![true; names.len()]);
                 let matcher = filter.matcher();
                 assert_eq!(on_bytes.interval, interval, "{filter:?}");
                 if !on_bytes.interval {

@@ -1104,11 +1104,11 @@ impl<'t> Parser<'t> {
         }
         self.keyword("index");
         if !self.eat("(") {
-            return Ok(Some(Hint::Index(vec![self.path()?])));
+            return Ok(Some(Hint::Index(vec![self.field()?])));
         }
-        let mut fields = vec![self.path()?];
+        let mut fields = vec![self.field()?];
         while self.eat(",") {
-            fields.push(self.path()?);
+            fields.push(self.field()?);
         }
         self.expect(")")?;
         Ok(Some(Hint::Index(fields)))
@@ -1896,10 +1896,10 @@ impl fmt::Display for Filter {
             Some(Hint::Index(fields)) => {
                 write!(f, "{gap}use index ")?;
                 match &fields[..] {
-                    [one] => write_path(f, one)?,
+                    [one] => write_field(f, &one.path, one.fold)?,
                     several => {
                         f.write_char('(')?;
-                        write_list(f, several, |f, path| write_path(f, path))?;
+                        write_list(f, several, |f, one| write_field(f, &one.path, one.fold))?;
                         f.write_char(')')?;
                     }
                 }

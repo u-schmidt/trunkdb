@@ -5,6 +5,7 @@ use crate::catalog::{Catalog, IndexMeta};
 use crate::check::FileInfo;
 use crate::data::{CellShape, PackedBuild, cell_shape, read_data_page};
 use crate::database::ReadGuard;
+use crate::fold::Field;
 use crate::index::{BTreeIndex, KeyRange, SortedBuild};
 use crate::storage::{PageId, PageStore, PendingPages, RecordLocation, SlottedPage};
 use std::collections::HashSet;
@@ -77,7 +78,7 @@ pub struct CollectionStats {
 #[non_exhaustive]
 pub struct IndexStats {
     /// `["_id"]` for the primary index.
-    pub fields: Vec<String>,
+    pub fields: Vec<Field>,
     /// Built with `IndexOptions::unique` (SPEC §33).
     pub unique: bool,
     /// Built with `IndexOptions::sparse` (SPEC §44).
@@ -223,7 +224,7 @@ fn collection_stats(
         Ok(())
     })?;
     let (mut primary, primary_after) = primary;
-    primary.fields = vec!["_id".to_string()];
+    primary.fields = vec!["_id".into()];
     primary.unique = true;
     if meta.current_data_page != 0 && !data_pages.contains(&meta.current_data_page) {
         visit_page(meta.current_data_page, &mut data_pages)?;
@@ -597,7 +598,13 @@ mod tests {
         let options: Vec<(String, bool, bool)> = people
             .indexes
             .iter()
-            .map(|index| (index.fields.join(","), index.unique, index.sparse))
+            .map(|index| {
+                (
+                    crate::fold::names(&index.fields),
+                    index.unique,
+                    index.sparse,
+                )
+            })
             .collect();
         assert_eq!(
             options,
@@ -605,7 +612,7 @@ mod tests {
                 ("age".to_string(), false, false),
                 ("email".to_string(), true, false),
                 ("nick".to_string(), false, true),
-                ("team,age".to_string(), false, false),
+                ("(team, age)".to_string(), false, false),
                 ("address.city".to_string(), false, false),
                 ("tags[*]".to_string(), false, false),
             ]

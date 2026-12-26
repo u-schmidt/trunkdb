@@ -1,6 +1,6 @@
 //! Conditions and sorts through a fold (SPEC §214.12): each beside the same
-//! one without, read from documents. `cargo run --release --bin folds
-//! [documents]`.
+//! one without, read from documents, then by an index each (§215.8), with
+//! what the indexes take. `cargo run --release --bin folds [documents]`.
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 use trunkdb::query::{Condition, Filter};
@@ -63,9 +63,6 @@ fn main() {
         batch.commit().unwrap();
     }
     db.checkpoint().unwrap();
-    println!("{n} documents, no index; the median of 9\n");
-    println!("| read | results | no fold | `nocase` | `noaccent` |");
-    println!("|---|---:|---:|---:|---:|");
     type Make = fn(trunkdb::Field) -> Filter;
     let rows: [(&str, &str, Make); 7] = [
         ("`plain = …`", "plain", |f| {
@@ -89,18 +86,40 @@ fn main() {
         }),
         ("`order by name`", "name", |f| Filter::new().sort_asc(f)),
     ];
-    for (what, path, make) in rows {
-        let time = |field: trunkdb::Field| {
-            let filter = make(field);
-            let took = median(|| docs.find(filter.clone()).unwrap().len());
-            format!("{:.1} ms", took.as_secs_f64() * 1e3)
-        };
-        let results = docs.find(make(path.into())).unwrap().len();
-        println!(
-            "| {what} | {results} | {} | {} | {} |",
-            time(path.into()),
-            time(nocase(path)),
-            time(noaccent(path)),
-        );
+    let table = |title: &str| {
+        println!("{n} documents, {title}; the median of 9\n");
+        println!("| read | results | no fold | `nocase` | `noaccent` |");
+        println!("|---|---:|---:|---:|---:|");
+        for (what, path, make) in rows {
+            let time = |field: trunkdb::Field| {
+                let filter = make(field);
+                let took = median(|| docs.find(filter.clone()).unwrap().len());
+                format!("{:.3} ms", took.as_secs_f64() * 1e3)
+            };
+            let results = docs.find(make(path.into())).unwrap().len();
+            println!(
+                "| {what} | {results} | {} | {} | {} |",
+                time(path.into()),
+                time(nocase(path)),
+                time(noaccent(path)),
+            );
+        }
+    };
+    table("no index");
+    println!();
+    for path in ["name", "plain"] {
+        for field in [path.into(), nocase(path), noaccent(path)] {
+            let started = Instant::now();
+            docs.ensure_index(&field).unwrap();
+            println!(
+                "index on {field}: made in {:.0} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
+    for index in &db.stats().unwrap().collections[0].indexes {
+        println!("{}: {} pages", index.fields[0], index.pages);
+    }
+    println!();
+    table("an index on each");
 }

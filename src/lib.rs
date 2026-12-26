@@ -207,9 +207,9 @@ pub enum Error {
     },
     /// A write would give document `id` a value in a unique index's
     /// `field` equal to document `existing`'s (SPEC §33) — or, from
-    /// `ensure_unique_index`, two stored documents already share one.
+    /// `ensure_index_with`, two stored documents already share one.
     /// Null and missing values never count. The whole batch was rolled
-    /// back; `ensure_unique_index` created no index.
+    /// back; `ensure_index_with` created no index.
     #[non_exhaustive]
     #[error(
         "collection {collection:?} has a unique index on {field:?}, and documents {existing} and {id} would have the same value there"
@@ -220,7 +220,7 @@ pub enum Error {
         /// The unique index, as `Collection::indexes` names it.
         field: String,
         /// The id of the document being written — or, from
-        /// `ensure_unique_index`, being added to the new index.
+        /// `ensure_index_with`, being added to the new index.
         id: document::DocId,
         /// The id of the document that already has this value in
         /// `field`.

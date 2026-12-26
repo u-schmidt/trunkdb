@@ -536,8 +536,8 @@ impl OpenOptions {
     /// reads fail with `Error::SnapshotTooOld`. A batch may be seen a
     /// moment before it is durable, if the writer's flush then fails.
     ///
-    /// This needs the file at format 17, which a writer of this release
-    /// stamps at its open, and the lock files beside it: `<path>.readers`
+    /// This needs the file at format 17 or later, which a writer of this
+    /// release stamps at its open, and the lock files beside it: `<path>.readers`
     /// and `<path>.gate`, which are made here if they aren't there. Where
     /// neither holds, as for a file an older release wrote last, or in a
     /// directory the reader may not write before any writer has been
@@ -572,7 +572,7 @@ impl OpenOptions {
     ///
     /// An open writes the file when the WAL holds batches, after a crash
     /// or after a close whose last checkpoint was left for a reader, and
-    /// once in the file's life, to stamp format 17. It shuts the gate, so
+    /// once after an update of trunkdb, to stamp a newer format. It shuts the gate, so
     /// that no new read begins, asks the readers under way to let go
     /// (SPEC §189), which ends their snapshots, and waits up to this
     /// long. Readers still there then, the open fails with an `Error::Io`
@@ -1037,15 +1037,15 @@ impl Database {
     }
 
     /// `open_with` for `OpenOptions::read_only` (SPEC §88, §185.6): by
-    /// the lock files, beside a writer, for a file at format 17 whose
+    /// the lock files, beside a writer, for a file from format 17 on whose
     /// lock files are there or can be made; else as §88 has it, holding
     /// the file shared. Having the file, it looks again: a writer that
-    /// came in between has stamped 17 and made the lock files first, and
+    /// came in between has stamped the file and made the lock files first, and
     /// the open lets go and goes by them, at most once.
     fn open_read_only(path: &Path, options: OpenOptions) -> crate::Result<Self> {
         let mut looked_again = false;
         loop {
-            if FileStore::peek_format(path)? == Some(crate::storage::FORMAT_VERSION)
+            if FileStore::peek_format(path)?.is_some_and(|f| f >= crate::storage::LOCK_FILES_FORMAT)
                 && let Some(locks) = ReaderLocks::open(path)?
             {
                 let side = ReaderSide {
@@ -1071,7 +1071,7 @@ impl Database {
             }
             let store = FileStore::open_read_only(path)?;
             if !looked_again
-                && store.opened_format() == crate::storage::FORMAT_VERSION
+                && store.opened_format() >= crate::storage::LOCK_FILES_FORMAT
                 && ReaderLocks::open(path)?.is_some()
             {
                 looked_again = true;
@@ -2270,13 +2270,13 @@ impl ReaderSide {
         let ended = Arc::clone(self.locks.ended());
         let store = FileStore::open_beside_writer(&self.path, ended, hold.ended_at())?;
         let format = store.opened_format();
-        if format != crate::storage::FORMAT_VERSION {
+        if format < crate::storage::LOCK_FILES_FORMAT {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "the database file says format {format} now, not {}: it was replaced; open it \
+                    "the database file says format {format} now, before {}: it was replaced; open it \
                      again",
-                    crate::storage::FORMAT_VERSION
+                    crate::storage::LOCK_FILES_FORMAT
                 ),
             )
             .into());
@@ -2980,10 +2980,10 @@ mod tests {
 
     /// A file still at 16 (SPEC §185.6): a reader holds the file itself,
     /// as §88 has it, read-only opens go together, and a writer's open
-    /// fails beside them. Alone, a writer stamps 17 into the file, and
+    /// fails beside them. Alone, a writer stamps the file, and
     /// readers go beside it from then on.
     #[test]
-    fn a_file_at_16_is_read_as_before_until_a_writer_stamps_17() {
+    fn a_file_at_16_is_read_as_before_until_a_writer_stamps_it() {
         let (_dir, path, db) = open_temp();
         db.write_batch(two_collection_batch()).unwrap();
         drop(db);
@@ -2999,11 +2999,33 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         let on_disk = std::fs::read(&path).unwrap();
-        assert_eq!(on_disk[28..32], 17u32.to_le_bytes(), "in the file itself");
+        assert_eq!(on_disk[28..32], 18u32.to_le_bytes(), "in the file itself");
         let reader = open_read_only(&path).unwrap();
         assert_two_collection_batch_present(&reader);
         drop(db);
         assert_two_collection_batch_present(&reader);
+    }
+
+    /// A file at 17 has lock files, so a reader goes by them at once, and
+    /// reads on while a writer comes and stamps the file 18 (SPEC §215.5).
+    #[test]
+    fn a_reader_of_a_file_at_17_reads_on_as_a_writer_stamps_it() {
+        let (_dir, path, db) = open_temp();
+        db.write_batch(two_collection_batch()).unwrap();
+        drop(db);
+        crate::storage::rewrite_format_version(&path, 17);
+
+        let reader = open_read_only(&path).unwrap();
+        assert_two_collection_batch_present(&reader);
+        let mode = reader.open_info().mode;
+        assert_eq!(mode, crate::OpenMode::ReadOnlyBesideWriter);
+        assert_eq!(reader.file_info().unwrap().format_version, 17);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[28], 18, "in the file itself");
+        db.write_batch(vec![insert("more", 1, 10)]).unwrap();
+        assert_two_collection_batch_present(&reader);
+        assert_eq!(get(&reader, "more", 1), Some(Document::Int(10)));
+        assert_eq!(reader.file_info().unwrap().format_version, 18);
     }
 
     /// A read-only open beside a writer reads, call by call, what the
@@ -3618,21 +3640,21 @@ mod tests {
                  development build), which this build can't read",
             ),
             (
-                18,
+                19,
                 crate::FormatError::Newer {
-                    found: 18,
-                    current: 17,
+                    found: 19,
+                    current: 18,
                 },
-                "file has format 18, newer than this build's 17 — open it with a newer trunkdb",
+                "file has format 19, newer than this build's 18 — open it with a newer trunkdb",
             ),
             (
                 5,
                 crate::FormatError::Older {
                     found: 5,
                     oldest: 6,
-                    current: 17,
+                    current: 18,
                 },
-                "file has format 5, older than this build's 17: export it with the trunkdb \
+                "file has format 5, older than this build's 18: export it with the trunkdb \
                  version that wrote it (`trunkdb export`), and import the export into a new \
                  file with this one",
             ),

@@ -475,34 +475,40 @@ pub unsafe extern "C" fn trunkdb_import(
 
 // ---- Indexes ----
 
-/// An index's fields: a name, or a JSON array of names.
-fn index_fields(text: &str) -> Result<Vec<String>, Fail> {
+/// An index's fields: a name, `{"nocase": name}` or `{"noaccent": name}`
+/// for one in a fold (SPEC §215.6), or a JSON array of them.
+fn index_fields(text: &str) -> Result<Vec<db::Field>, Fail> {
     let bad = || {
         Fail::parse(
             "fields",
-            r#"a field's name, or a JSON array of them, like ["team", "email"]"#,
+            r#"a field's name, {"nocase": name} or {"noaccent": name}, or a JSON array of them, like ["team", "email"]"#,
         )
     };
+    let one = |field: Value| match field {
+        Value::String(name) => Ok(name.into()),
+        Value::Object(fold) if fold.len() == 1 => match fold.into_iter().next() {
+            Some((fold, Value::String(name))) if fold == "nocase" => Ok(db::nocase(name)),
+            Some((fold, Value::String(name))) if fold == "noaccent" => Ok(db::noaccent(name)),
+            _ => Err(bad()),
+        },
+        _ => Err(bad()),
+    };
     match serde_json::from_str::<Value>(text) {
-        Ok(Value::String(name)) => Ok(vec![name]),
-        Ok(Value::Array(names)) => (names.into_iter())
-            .map(|name| match name {
-                Value::String(name) => Ok(name),
-                _ => Err(bad()),
-            })
-            .collect(),
-        Ok(_) => Err(bad()),
+        Ok(Value::Array(fields)) => fields.into_iter().map(one).collect(),
+        Ok(field) => Ok(vec![one(field)?]),
         // A bare name, as `status`.
         Err(_) if !text.trim().is_empty() && !text.trim_start().starts_with(['[', '{', '"']) => {
-            Ok(vec![text.to_string()])
+            Ok(vec![text.into()])
         }
         Err(_) => Err(bad()),
     }
 }
 
 /// Makes an index on `fields` unless there is one; `created` says
-/// whether this call made it. `options`, JSON or null: `unique`,
-/// `sparse`.
+/// whether this call made it. `fields` is a field's name, or a JSON array
+/// of them; a field without its case, or its case and accents, is
+/// `{"nocase": name}` or `{"noaccent": name}`. `options`, JSON or null:
+/// `unique`, `sparse`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trunkdb_index_ensure(
     db: *const trunkdb_db,

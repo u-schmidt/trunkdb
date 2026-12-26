@@ -11,6 +11,7 @@
 //!   keys sort by the first value, then the second, and so on.
 
 use crate::document::{DocId, Document};
+use std::borrow::Borrow;
 
 /// Longest key the B-tree accepts. Small enough that any page holds at
 /// least four entries, which is what keeps splits safe with keys of
@@ -329,7 +330,7 @@ fn string_len(encoded: &[u8]) -> Option<usize> {
 
 /// A compound index's key for a document with these values in its
 /// fields, in order (SPEC §43.2).
-pub fn compound(values: &[&Document], id: DocId) -> Vec<u8> {
+pub fn compound<V: Borrow<Document>>(values: &[V], id: DocId) -> Vec<u8> {
     let mut key = encode_values(values);
     key.extend_from_slice(&id.0);
     key
@@ -340,10 +341,12 @@ pub fn compound(values: &[&Document], id: DocId) -> Vec<u8> {
 /// it leaves out as `TAG_OTHER`. A compound index holds every document:
 /// an `Eq` on its first field must find them all, whatever the others
 /// hold.
-pub fn encode_values(values: &[&Document]) -> Vec<u8> {
+pub fn encode_values<V: Borrow<Document>>(values: &[V]) -> Vec<u8> {
     let mut out = Vec::new();
     for value in values {
-        out.extend(encode_value_in(value, values.len()).unwrap_or_else(|| vec![TAG_OTHER]));
+        out.extend(
+            encode_value_in(value.borrow(), values.len()).unwrap_or_else(|| vec![TAG_OTHER]),
+        );
     }
     out
 }

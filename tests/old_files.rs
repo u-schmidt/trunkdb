@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use trunkdb::query::{Filter, QueryPlan};
-use trunkdb::{Database, Document, IndexOptions, OpenOptions};
+use trunkdb::{Database, Document, Field, IndexInfo, IndexOptions, OpenOptions, noaccent, nocase};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -126,6 +126,9 @@ fn write_database(path: &Path) {
     // Dates and times of day as keys (SPEC §173).
     tasks.ensure_index("due").unwrap();
     tasks.ensure_index("starts").unwrap();
+    // Text in a fold (SPEC §215).
+    tasks.ensure_index(nocase("owner")).unwrap();
+    tasks.ensure_index((noaccent("owner"), "status")).unwrap();
     let digests = ["", "AA==", "AAE=", "AAEC", "gA==", "f/8=", "/f7/", "/w=="];
     let statuses = ["open", "blocked", "done", "dropped"];
     // Long names, so the compound index has more than a leaf's worth of
@@ -142,7 +145,10 @@ fn write_database(path: &Path) {
         let owner = match n % 5 {
             0 => String::new(),
             1 => r#", "owner": null"#.to_string(),
-            _ => format!(r#", "owner": "person-{}""#, random.next(30)),
+            _ => {
+                let person = ["person", "Person", "Pèrson"][random.next(3) as usize];
+                format!(r#", "owner": "{person}-{}""#, random.next(30))
+            }
         };
         let json = format!(
             r#"{{"n": {n}, "title": "task {n}", "status": "{}", "team": "{}", "hours": {hours}, "created": {{"$date": "2026-{:02}-{:02}T{:02}:00:00Z"}}, "tags": ["t{}", "t{}"], "digest": {{"$binary": "{}"}}, "due": {{"$date": "2027-{:02}-{:02}"}}, "starts": {{"$time": "{:02}:{:02}:00"}}{owner}}}"#,
@@ -187,6 +193,12 @@ fn write_database(path: &Path) {
     db.checkpoint().unwrap();
 }
 
+/// An index's fields as a report has them: a path, or, in a fold,
+/// `{"nocase": path}`.
+fn index_fields(index: &IndexInfo) -> Document {
+    field(&index.to_document(), "fields").unwrap().clone()
+}
+
 /// Each collection's documents in id order, and its indexes, as text
 /// lines: what `documents.jsonl` and `indexes.jsonl` hold.
 fn contents(db: &Database) -> (Vec<String>, Vec<String>) {
@@ -201,15 +213,10 @@ fn contents(db: &Database) -> (Vec<String>, Vec<String>) {
             ));
         }
         for index in collection.indexes().unwrap() {
-            let fields: Vec<Document> = index
-                .fields()
-                .iter()
-                .map(|f| Document::from(f.as_str()))
-                .collect();
             indexes.push(format!(
                 r#"{{"collection": {}, "fields": {}, "unique": {}, "sparse": {}}}"#,
                 Document::from(name.as_str()),
-                Document::Array(fields),
+                index_fields(&index),
                 index.is_unique(),
                 index.is_sparse(),
             ));
@@ -308,22 +315,31 @@ fn expected(dir: &Path) -> Vec<(String, Vec<Document>, Vec<Document>)> {
     collections
 }
 
-fn first_field(index: &Document) -> &str {
+fn first_field(index: &Document) -> Field {
     let Some(Document::Array(fields)) = field(index, "fields") else {
         panic!("{index}")
     };
-    let Document::String(first) = &fields[0] else {
-        panic!("{index}")
+    let path = |name| match field(&fields[0], name) {
+        Some(Document::String(path)) => Some(path.as_str()),
+        _ => None,
     };
-    first
+    match (&fields[0], path("nocase"), path("noaccent")) {
+        (Document::String(path), ..) => path.into(),
+        (_, Some(path), _) => nocase(path),
+        (_, _, Some(path)) => noaccent(path),
+        _ => panic!("{index}"),
+    }
 }
 
 /// The same documents, and, where the filter sorts, the sort key in the
 /// same order: documents with equal keys may come in any order.
-fn same_answer(found: Vec<Document>, expected: Vec<Document>, key: &str, what: &str) {
+fn same_answer(found: Vec<Document>, expected: Vec<Document>, key: &Field, what: &str) {
     let keys = |docs: &[Document]| -> Vec<String> {
         docs.iter()
-            .map(|d| field(d, key).map(|v| v.to_string()).unwrap_or_default())
+            .map(|d| match (field(d, key.path()), key.fold()) {
+                (Some(Document::String(s)), Some(fold)) => fold.apply(s).into_owned(),
+                (value, _) => value.map(|v| v.to_string()).unwrap_or_default(),
+            })
             .collect()
     };
     assert_eq!(keys(&found), keys(&expected), "{what}");
@@ -339,18 +355,19 @@ fn same_answer(found: Vec<Document>, expected: Vec<Document>, key: &str, what: &
 /// through an index (`true`) rather than a scan.
 fn filters_through(index: &Document, documents: &[Document]) -> Vec<(Filter, bool)> {
     let first = first_field(index);
+    let first = || first.clone();
     let mut filters = vec![
-        (Filter::new().sort_asc(first), false),
-        (Filter::new().sort_desc(first), false),
-        (Filter::new().is_null(first), false),
+        (Filter::new().sort_asc(first()), false),
+        (Filter::new().sort_desc(first()), false),
+        (Filter::new().is_null(first().path()), false),
     ];
     for document in documents.iter().step_by(37) {
-        if let Some(value) = field(document, first) {
+        if let Some(value) = field(document, first().path()) {
             // A sparse index holds no nulls, so null is found by a scan.
             let indexed = *value != Document::Null;
-            filters.push((Filter::new().eq(first, value.clone()), indexed));
+            filters.push((Filter::new().eq(first(), value.clone()), indexed));
             filters.push((
-                Filter::new().gte(first, value.clone()).sort_asc(first),
+                Filter::new().gte(first(), value.clone()).sort_asc(first()),
                 false,
             ));
         }
@@ -398,15 +415,10 @@ fn every_release_since_0_23_reads_as_it_was_written() {
                 .unwrap()
                 .iter()
                 .map(|index| {
-                    let fields: Vec<Document> = index
-                        .fields()
-                        .iter()
-                        .map(|f| Document::from(f.as_str()))
-                        .collect();
                     doc(&format!(
                         r#"{{"collection": {}, "fields": {}, "unique": {}, "sparse": {}}}"#,
                         Document::from(name.as_str()),
-                        Document::Array(fields),
+                        index_fields(index),
                         index.is_unique(),
                         index.is_sparse(),
                     ))
@@ -429,7 +441,7 @@ fn every_release_since_0_23_reads_as_it_was_written() {
                     same_answer(
                         collection.find(filter.clone()).unwrap(),
                         sorted,
-                        first_field(index),
+                        &first_field(index),
                         &format!("{release}: {name}: {filter}"),
                     );
                 }
@@ -454,10 +466,8 @@ fn every_release_since_0_23_reads_as_it_was_written() {
                 let Some(Document::Array(fields)) = field(index, "fields") else {
                     panic!("{index}")
                 };
-                let Document::String(first) = &fields[0] else {
-                    panic!("{index}")
-                };
-                let taken = documents.iter().skip(1).find_map(|d| field(d, first));
+                let first = first_field(index).path().to_string();
+                let taken = documents.iter().skip(1).find_map(|d| field(d, &first));
                 if let (true, 1, Some(value)) = (unique, fields.len(), taken)
                     && *value != Document::Null
                 {

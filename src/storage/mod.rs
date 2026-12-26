@@ -8,7 +8,7 @@ mod slotted;
 mod snapshot;
 
 pub use file::{DEFAULT_CACHE_SIZE, FileStore};
-pub(crate) use file::{FORMAT_VERSION, HEADER_PAGE};
+pub(crate) use file::{HEADER_PAGE, LOCK_FILES_FORMAT};
 #[cfg(test)]
 pub(crate) use file::{clear_binding, rewrite_format_version, rewrite_releases};
 pub use page::Page;
