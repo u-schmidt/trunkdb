@@ -332,13 +332,14 @@ fn first_field(index: &Document) -> Field {
 }
 
 /// The same documents, and, where the filter sorts, the sort key in the
-/// same order: documents with equal keys may come in any order.
+/// same order: documents with equal keys may come in any order, and null
+/// and a missing field are equal (SPEC §32).
 fn same_answer(found: Vec<Document>, expected: Vec<Document>, key: &Field, what: &str) {
     let keys = |docs: &[Document]| -> Vec<String> {
         docs.iter()
             .map(|d| match (field(d, key.path()), key.fold()) {
                 (Some(Document::String(s)), Some(fold)) => fold.apply(s).into_owned(),
-                (value, _) => value.map(|v| v.to_string()).unwrap_or_default(),
+                (value, _) => value.unwrap_or(&Document::Null).to_string(),
             })
             .collect()
     };

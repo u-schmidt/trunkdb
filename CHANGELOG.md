@@ -1643,3 +1643,19 @@ limit, batches and a write-ahead log. Since then:
     same. **Breaking at compile time:** `IndexInfo::fields()` and
     `IndexStats::fields` hold `Field`s, not strings, in Rust and in C#;
     a field without a fold still equals its name.
+
+    Items 179–185 → 0.44.0. **Breaking at compile time, in one place:**
+    `IndexInfo::fields()` and `IndexStats::fields` hold `Field`s where
+    they held strings, in C# `IndexField`s; one without a fold compares
+    and prints as its name did. **File format 18:** files at 6 to 17
+    open with nothing converted, and 0.43.0 and older refuse a file once
+    0.44.0 has opened it for writing; keep an export or a copy from
+    before to go back. **Export version 5:** 1 to 4 import as before;
+    0.43.0 refuses it, and the GUIDE says how to take one there. The C
+    ABI is version 3, so a 0.44.0 wrapper needs a 0.44.0 library. New:
+    **what a database says about itself** (§208), **groups by a
+    date-time cut to a unit** (§209–§212), counted from an index's
+    entries where one holds what is read, **an OR of many values as a
+    set** (§213), and **text compared without case or accents**, with
+    indexes on it, unique ones too (§214, §215). WAL version 4, as in
+    0.43.0. With its fixture, as it writes files differently (§120.9).
