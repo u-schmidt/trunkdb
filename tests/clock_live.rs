@@ -50,6 +50,14 @@ fn before(at: DateTime, by: Duration) -> DateTime {
     .unwrap()
 }
 
+/// Two seconds from now: a device seen then goes silent `AGE` after, late
+/// enough that a machine which stalls while a test closes the database and
+/// opens it again still finds it there.
+fn soon() -> DateTime {
+    let now = DateTime::now();
+    DateTime::from_unix(now.unix_seconds() + 2, now.subsec_nanos()).unwrap()
+}
+
 /// The next event, within `PATIENCE`.
 fn next<T: std::fmt::Debug>(live: &trunkdb::LiveQuery<T>) -> Live<T> {
     live.recv_timeout(PATIENCE)
@@ -588,7 +596,7 @@ fn a_read_only_open_alone_sees_a_device_go_silent() {
     let (dir, db) = open(OpenOptions::default());
     let devices = db.collection::<Document>("devices");
     devices.ensure_index("last_seen").unwrap();
-    let van = devices.insert(device("van", DateTime::now())).unwrap();
+    let van = devices.insert(device("van", soon())).unwrap();
     drop(devices);
     drop(db);
     for entry in std::fs::read_dir(dir.path()).unwrap() {
@@ -625,7 +633,7 @@ fn a_read_only_open_after_the_writer_closed() {
     let (dir, db) = open(OpenOptions::default());
     let devices = db.collection::<Document>("devices");
     devices.ensure_index("last_seen").unwrap();
-    let van = devices.insert(device("van", DateTime::now())).unwrap();
+    let van = devices.insert(device("van", soon())).unwrap();
     drop(devices);
     drop(db);
     let reader = Database::open_with(
@@ -636,7 +644,7 @@ fn a_read_only_open_after_the_writer_closed() {
     expect_silent(&reader, van);
 }
 
-/// `van`, seen just now, goes silent in `reader`'s live query, and
+/// `van`, seen `soon`, goes silent in `reader`'s live query, and
 /// leaves its live aggregate's count.
 fn expect_silent(reader: &Database, van: trunkdb::DocId) {
     let devices = reader.collection::<Document>("devices");
@@ -647,7 +655,7 @@ fn expect_silent(reader: &Database, van: trunkdb::DocId) {
     let counted = devices
         .watch_aggregate(Filter::new().newer_than("last_seen", AGE), &n)
         .unwrap();
-    assert!(live.try_recv().is_none(), "seen just now: not silent");
+    assert!(live.try_recv().is_none(), "not silent yet");
     let Live::Entered { id, doc, .. } = next(&live) else {
         panic!("not entered");
     };

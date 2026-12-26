@@ -412,6 +412,9 @@ def test_a_live_query_against_now_sees_a_device_go_silent(tmp_path):
     """SPEC §204, §206: read again as time passes, with nothing written,
     in the writer's process and beside it."""
     age = timedelta(milliseconds=300)
+    # Python's clock may stand still between ticks, 16 ms on Windows before
+    # 3.13, and so be behind trunkdb's by one.
+    tick = timedelta(seconds=time.get_clock_info("time").resolution)
     path = tmp_path / "fleet.trunkdb"
     with trunkdb.open(path) as db:
         devices = db.collection("devices")
@@ -429,7 +432,7 @@ def test_a_live_query_against_now_sees_a_device_go_silent(tmp_path):
                     assert id == van and doc["last_seen"] == seen
                 case other:
                     pytest.fail(f"not entered: {other}")
-            assert datetime.now(timezone.utc) - seen > age, "never before its moment"
+            assert datetime.now(timezone.utc) + tick - seen > age, "never before its moment"
             assert reporting.next(10) == RowChanged({}, {"n": 0})
 
         # Beside the writer, read-only: the look reads it again at the moment.
@@ -444,4 +447,4 @@ def test_a_live_query_against_now_sees_a_device_go_silent(tmp_path):
                         assert doc["last_seen"] == again
                     case other:
                         pytest.fail(f"not silent again: {other}")
-                assert datetime.now(timezone.utc) - again > age
+                assert datetime.now(timezone.utc) + tick - again > age
