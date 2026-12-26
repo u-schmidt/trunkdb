@@ -260,9 +260,7 @@ impl Member {
             }));
         }
         // A decoded document holds its `_id`, as `find` sorts it.
-        let key = (filter.sort.iter())
-            .map(|key| value_or_null(doc, &key.field).clone())
-            .collect();
+        let key = (filter.sort.iter()).map(|key| key.value_in(doc)).collect();
         Ok(Some(Member { key, id }))
     }
 }

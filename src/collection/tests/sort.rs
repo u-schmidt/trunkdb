@@ -49,7 +49,11 @@ fn random_sorted_filter(rng: &mut XorShift, ids: &[DocId]) -> Filter {
         Some(1000),
     ];
     let skips = [0, 0, 0, 1, 3, 25, 1000];
-    let mut sort = vec![crate::query::Sort { field, order }];
+    let mut sort = vec![crate::query::Sort {
+        field,
+        fold: None,
+        order,
+    }];
     if rng.below(4) == 0 {
         // `_id` after `w`, which ties a lot, or keys after `_id`,
         // which never ties.
@@ -58,6 +62,7 @@ fn random_sorted_filter(rng: &mut XorShift, ids: &[DocId]) -> Filter {
             _ => "_id",
         };
         sort.push(crate::query::Sort {
+            fold: None,
             field: field.to_string(),
             order: [SortOrder::Asc, SortOrder::Desc][rng.below(2)],
         });
@@ -510,6 +515,7 @@ fn random_compound_filter(rng: &mut XorShift) -> Filter {
     let order = [SortOrder::Asc, SortOrder::Desc][rng.below(2)];
     let sort = (0..rng.below(4))
         .map(|_| crate::query::Sort {
+            fold: None,
             field: fields.remove(rng.below(fields.len())).to_string(),
             order: match rng.below(4) {
                 0 => [SortOrder::Asc, SortOrder::Desc][rng.below(2)],

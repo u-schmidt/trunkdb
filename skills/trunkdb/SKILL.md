@@ -92,6 +92,7 @@ it should be a `trunkdb::DateTime`. The common forms:
 status = "open" and hours >= 4
 name contains "ann"                      (substring, any case)
 title starts with "Fix"                  (a prefix, case counting)
+nocase(name) = "ada"                     (any case; noaccent(name): any accents too)
 notes matches "time-?out"                (a regex; "(?i)…" for any case)
 team in ("core", "web")
 due is null                              (null or missing)
@@ -146,7 +147,8 @@ read. Which conditions an index can serve is in `references/filters.md`;
 in short, `=`, ranges, `in`, `starts with`, `is null` and a regex
 beginning `^` and plain text (`matches "^Fix"`) can, while `!=`, `not
 in`, `not`, `contains`, any other regex, `exists` and a type (`is
-string`) read every document. To speed up a query:
+string`) read every document, and so does any condition or sort on
+`nocase(…)` or `noaccent(…)`. To speed up a query:
 
 1. Run it with `--explain`. A `scan of every document` with many
    documents is what an index helps.

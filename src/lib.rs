@@ -71,6 +71,7 @@ mod document;
 mod durability;
 mod explain;
 mod export;
+mod fold;
 mod free_space;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -112,6 +113,7 @@ pub use database::{Database, OpenOptions};
 pub use datetime::{Date, DateTime, ParseDateTimeError, Time};
 pub use document::{DocId, Document, ParseIdError};
 pub use export::{ImportOptions, Summary, Verified, verify_export};
+pub use fold::{Field, Fold, noaccent, nocase};
 pub use json::ParseDocumentError;
 pub use live::{Live, LiveAggregate, LiveQuery, LiveRow};
 pub use map::Map;

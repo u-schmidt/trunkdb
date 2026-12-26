@@ -7,6 +7,7 @@
 
 use crate::datetime::DateTime;
 use crate::document::{DocId, Document, ID_FIELD, encode_document};
+use crate::fold::Field;
 use crate::map::Map;
 use crate::path::Path;
 use crate::query::{Condition, Filter, Matcher, Panicked, SortOrder};
@@ -566,25 +567,25 @@ impl Aggregate {
 
     /// Rows by `column` (or a group field), smallest first, replacing
     /// any earlier order.
-    pub fn sort_asc(mut self, column: impl Into<String>) -> Self {
+    pub fn sort_asc(mut self, column: impl Into<Field>) -> Self {
         self.rows = self.rows.sort_asc(column);
         self
     }
 
     /// Rows by `column`, largest first, replacing any earlier order.
-    pub fn sort_desc(mut self, column: impl Into<String>) -> Self {
+    pub fn sort_desc(mut self, column: impl Into<Field>) -> Self {
         self.rows = self.rows.sort_desc(column);
         self
     }
 
     /// Then by `column`, smallest first, for rows equal so far.
-    pub fn then_asc(mut self, column: impl Into<String>) -> Self {
+    pub fn then_asc(mut self, column: impl Into<Field>) -> Self {
         self.rows = self.rows.then_asc(column);
         self
     }
 
     /// Then by `column`, largest first.
-    pub fn then_desc(mut self, column: impl Into<String>) -> Self {
+    pub fn then_desc(mut self, column: impl Into<Field>) -> Self {
         self.rows = self.rows.then_desc(column);
         self
     }

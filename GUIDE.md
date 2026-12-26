@@ -98,6 +98,32 @@ assert_eq!(page.to_string(), r#"team = "core" order by name limit 20 offset 40"#
 `select` are there too; a mistake comes
 back as `ParseFilterError`, with its line and column.
 
+### Text without case or accents
+
+Strings compare by their characters' code points: `=` tells `Ada` from
+`ada`, and a sorted list has `Ulm`, `Zelt`, `erde`, `Übung`, in that
+order. Two functions around a path leave that out, in a comparison and
+in a sort (SPEC §214):
+
+```rust
+use trunkdb::{noaccent, nocase};
+
+let ada = users.find(Filter::new().eq(nocase("name"), "ADA"))?;
+let page = Filter::new().sort_asc(noaccent("name")).then_asc("name").limit(20);
+assert_eq!(page.to_string(), "order by noaccent(name), name limit 20");
+```
+
+- **`nocase`** ignores case: `Straße` is `STRASSE`, but `schön` isn't
+  `schon`. For finding a name however it was typed.
+- **`noaccent`** ignores case and the marks on Latin letters: `Übung`
+  sorts with `u`, `München` is found by `starts with "mun"`. For lists
+  people read, and search boxes. It isn't any one language's order:
+  Swedish puts `ä` after `z`.
+
+The value beside it is folded as well, the document isn't changed, and
+what isn't a string compares as always. No index serves them yet, so
+they read every document the rest of the filter leaves.
+
 ### A regex
 
 `matches` takes a regex, the `regex` crate's syntax, matching anywhere

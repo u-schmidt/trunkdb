@@ -47,6 +47,7 @@ query returns.
 | `a in (1, 2, 3)`, `a not in (…)` | `a` is one of the list (or none of it) |
 | `a contains "x"` | the string `a` has `x` in it, any case |
 | `a starts with "x"` | the string `a` begins with `x`, case counting |
+| `nocase(a) = "x"`, `noaccent(a) = "x"` | the same without case, or without case and accents |
 | `a matches "^x\\d+"` | the regex matches somewhere in the string `a` |
 | `a is null`, `a is not null` | `a` is null or missing (or neither) |
 | `a is string`, `a is not number` | `a` holds a value of that type (or doesn't, missing too) |
@@ -135,6 +136,13 @@ Strings compare by Unicode code point, so case counts: `"B" < "a"`,
 uppercase before lowercase, and `"Ä"` after `"z"`. `order by` sorts
 them the same way.
 
+- `nocase(a)` around the path leaves case out, `noaccent(a)` case and
+  the accents of Latin letters: `nocase(name) = "ada"` finds "Ada",
+  `noaccent(city) starts with "mun"` finds "München", and `order by
+  noaccent(name)` puts "Übung" with "u", the order to show people. They
+  go with `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `contains`,
+  `starts with` and `order by`, not with `is`, `has` or `matches`;
+  inside `has`, `nocase(@)` is the element. No index serves them.
 - `a contains "x"` finds `x` anywhere in `a`, in any case, but reads
   every document.
 - `a starts with "x"` finds strings beginning with `x`, case counting:
@@ -209,6 +217,7 @@ with anything else; the rest of the filter is checked on what it reads:
 | `in (…)`, `starts with`, `matches "^text…"` | `contains`, any other `matches` |
 | an `or` whose every branch is served | an `or` with one branch that isn't |
 | `has (…)`, `[*]` paths, with an index on that path | `exists(…)`, `size(…)`, `is string` and the other types |
+| | anything on `nocase(…)` or `noaccent(…)`, a sort too |
 
 So write the values you want, `status in ("open", "late")`, rather
 than the ones you don't, `status not in ("done", "cancelled")`.

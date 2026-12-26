@@ -5,6 +5,7 @@
 //! queries all decide by these.
 
 use crate::document::Document;
+use crate::fold::Fold;
 use crate::map::Map;
 use crate::query::{Op, SortOrder};
 
@@ -33,7 +34,7 @@ pub(crate) fn value_matches(op: &Op, field_value: &Document, value: &Document) -
     if let Op::Contains = op {
         return match (field_value, value) {
             (Document::String(haystack), Document::String(needle)) => {
-                fold_case(haystack).contains(&fold_case(needle))
+                (Fold::Case.apply(haystack)).contains(Fold::Case.apply(needle).as_ref())
             }
             _ => false,
         };
@@ -113,15 +114,6 @@ pub(crate) fn holds(op: &Op, ord: Option<std::cmp::Ordering>) -> bool {
         (Op::Gte, Some(o)) => o != std::cmp::Ordering::Less,
         _ => false,
     }
-}
-
-/// Case folding for `Op::Contains`: Unicode lowercasing, plus `ß` → `ss`
-/// — `to_lowercase` leaves `ß` alone, so without it "Straße" wouldn't
-/// contain "STRASSE", a likely search in German text. Not full Unicode
-/// case folding (that needs the Unicode `CaseFolding` table, i.e. a
-/// dependency), but it covers the everyday cases.
-pub(crate) fn fold_case(s: &str) -> String {
-    s.to_lowercase().replace('ß', "ss")
 }
 
 /// `a == b` as a filter's `Eq` sees it — what a unique index forbids

@@ -71,6 +71,7 @@ fn main() {
                 total.reported += ran.reported;
                 total.custom += ran.custom;
                 total.regexes += ran.regexes;
+                total.folds += ran.folds;
                 total.against_now += ran.against_now;
                 total.live_now += ran.live_now;
                 total.live_events += ran.live_events;
@@ -125,6 +126,7 @@ fn main() {
     println!("  reported changed (§135): {}", total.reported);
     println!("  custom conditions (§136): {}", total.custom);
     println!("  regex conditions (§169): {}", total.regexes);
+    println!("  paths in a fold (§214): {}", total.folds);
     println!(
         "  comparisons with the clock (§203): {}, live queries and aggregates with one (§204) {}",
         total.against_now, total.live_now
