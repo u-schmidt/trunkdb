@@ -96,6 +96,9 @@ Not decided: whether trunkdb goes on crates.io, with its docs on
 docs.rs, or stays on GitHub alone, as now.
 
 ### Planned
+- **Text compared without case or accents:** `nocase(name)` and
+  `noaccent(name)` in conditions, sorts and indexes, a unique one too;
+  designed in two steps (§214).
 - **Longer fuzzing runs,** with AddressSanitizer too, and short ones in
   CI on nightly (§55.6).
 
