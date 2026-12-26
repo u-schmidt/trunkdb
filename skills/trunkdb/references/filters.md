@@ -142,7 +142,8 @@ them the same way.
   noaccent(name)` puts "Übung" with "u", the order to show people. They
   go with `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `contains`,
   `starts with` and `order by`, not with `is`, `has` or `matches`;
-  inside `has`, `nocase(@)` is the element. No index serves them.
+  inside `has`, `nocase(@)` is the element. An index on the same
+  function and path serves them, one on the plain field doesn't.
 - `a contains "x"` finds `x` anywhere in `a`, in any case, but reads
   every document.
 - `a starts with "x"` finds strings beginning with `x`, case counting:
@@ -217,7 +218,7 @@ with anything else; the rest of the filter is checked on what it reads:
 | `in (…)`, `starts with`, `matches "^text…"` | `contains`, any other `matches` |
 | an `or` whose every branch is served | an `or` with one branch that isn't |
 | `has (…)`, `[*]` paths, with an index on that path | `exists(…)`, `size(…)`, `is string` and the other types |
-| | anything on `nocase(…)` or `noaccent(…)`, a sort too |
+| the same on `nocase(a)` or `noaccent(a)`, and a sort by it, with an index on just that | `nocase(a)` or `noaccent(a)` with an index on `a` alone |
 
 So write the values you want, `status in ("open", "late")`, rather
 than the ones you don't, `status not in ("done", "cancelled")`.

@@ -210,8 +210,26 @@ def test_indexes(team):
     assert team.indexes()[1]["sparse"] is True
     assert team.drop_index(["status", "n"])
     assert not team.drop_index("nope")
-    with pytest.raises(TypeError, match="an index's fields"):
-        team.ensure_index(3)
+    for bad in (3, [3], {"upper": "name"}, {"nocase": 3}, {}, {"nocase": "a", "noaccent": "b"}):
+        with pytest.raises(TypeError, match="an index's fields"):
+            team.ensure_index(bad)
+
+
+def test_an_index_on_a_fold(team):
+    from trunkdb import noaccent, nocase
+
+    assert team.ensure_index(nocase("name"), unique=True)
+    assert team.ensure_index(["status", noaccent("name")])
+    fields = [i["fields"] for i in team.indexes()]
+    assert fields == [[nocase("name")], ["status", noaccent("name")]]
+    assert "nocase(name)" in team.explain("nocase(name) = :n", {"n": "X"})
+    team.insert({"name": "Ünal"})
+    with pytest.raises(trunkdb.DuplicateValueError):
+        team.insert({"name": "ünAL"})
+    team.insert({"name": "Unal"})
+    # A name with parentheses stays a name.
+    assert not team.drop_index("nocase(name)")
+    assert team.drop_index(fields[0])
 
 
 def test_a_unique_index_refuses_a_second_value(team):

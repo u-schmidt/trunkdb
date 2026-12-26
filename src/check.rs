@@ -11,6 +11,7 @@ use crate::document::{DocId, Document};
 use crate::index::{BTreeIndex, Index, KeyRange, key};
 use crate::release::Release;
 use crate::storage::{PAGE_SIZE, PageId, PageStore, RecordLocation, SlottedPage, SnapshotStore};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// What the file is, from its header.
@@ -538,7 +539,7 @@ fn same_in_run(
         let (_, doc) = records.get(*loc)?;
         for (part, values) in unique_tuples(&doc, index) {
             if part == value_part {
-                seen.push((*id, values.into_iter().cloned().collect()));
+                seen.push((*id, values.into_iter().map(Cow::into_owned).collect()));
             }
         }
     }
@@ -556,11 +557,9 @@ fn report_equal_values(
     reported: &mut BTreeSet<(DocId, DocId)>,
 ) {
     for (i, (a, a_values)) in seen.iter().enumerate() {
-        let a_values: Vec<&Document> = a_values.iter().collect();
-        let equal = seen[i + 1..].iter().find(|(b, b_values)| {
-            let b_values: Vec<&Document> = b_values.iter().collect();
-            b != a && same_values(&a_values, &b_values)
-        });
+        let equal = seen[i + 1..]
+            .iter()
+            .find(|(b, b_values)| b != a && same_values(a_values, b_values));
         if let Some((b, _)) = equal
             && reported.insert((*a.min(b), *a.max(b)))
         {
@@ -610,7 +609,10 @@ fn name_missing(
             continue;
         }
         for (part, values) in unique_tuples(&doc, index) {
-            let mut seen = vec![(id, values.into_iter().cloned().collect::<Vec<_>>())];
+            let mut seen = vec![(
+                id,
+                values.into_iter().map(Cow::into_owned).collect::<Vec<_>>(),
+            )];
             let mut under = tree.walk(store, KeyRange::prefixed(&part), false);
             while let Some(entry) = under.step() {
                 let (key, at) = entry?;
@@ -623,7 +625,7 @@ fn name_missing(
                 {
                     for (other_part, values) in unique_tuples(&doc, index) {
                         if other_part == part {
-                            seen.push((other, values.into_iter().cloned().collect()));
+                            seen.push((other, values.into_iter().map(Cow::into_owned).collect()));
                         }
                     }
                 }
@@ -796,7 +798,7 @@ mod tests {
         assert_eq!(report.problems, Vec::<String>::new());
         assert_eq!((report.collections, report.documents), (2, 200));
         let info = db.file_info().unwrap();
-        assert_eq!((info.format_version, info.page_size), (17, PAGE_SIZE));
+        assert_eq!((info.format_version, info.page_size), (18, PAGE_SIZE));
         assert_eq!(info.pages, report.pages);
         assert!(info.free_pages > 0, "the deletes freed pages");
 

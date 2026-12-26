@@ -121,8 +121,23 @@ assert_eq!(page.to_string(), "order by noaccent(name), name limit 20");
   Swedish puts `ä` after `z`.
 
 The value beside it is folded as well, the document isn't changed, and
-what isn't a string compares as always. No index serves them yet, so
-they read every document the rest of the filter leaves.
+what isn't a string compares as always.
+
+An index serves them if it is on the same function around the same path
+(SPEC §215); a unique one keeps two spellings of one value apart:
+
+```rust
+use trunkdb::{IndexOptions, noaccent, nocase};
+
+users.ensure_index_with(nocase("email"), IndexOptions::new().unique())?;
+users.ensure_index(noaccent("name"))?;              // sorted lists, search boxes
+users.ensure_index(("team", noaccent("name")))?;    // a tuple where only some have one
+```
+
+It doesn't serve `email = "ada@example.org"` without the function, so
+write the query as the index is; an index on `email` can stand beside
+it. Selecting or grouping by the field reads the document, as the index
+has only the folded text.
 
 ### A regex
 
@@ -1153,11 +1168,17 @@ index pages rewritten smaller as they are written, and all of them by
 `db.compact()`, which is worth running once. 0.33.0 and older refuse a
 file once it has been opened for writing. The release after 0.34 adds
 dates and times of day, file format 15 (SPEC §173), which 0.34.0
-refuses in the same way.
+refuses in the same way. The release after 0.43 can index text without
+case or accents, file format 18 (SPEC §215): an older file opens with
+nothing converted, and 0.43.0 refuses it once it has been opened for
+writing.
 Export and import move data across releases either way, as far as
 the export allows: releases after 0.31.0 write exports of version 3,
-which 0.31.0 and older refuse, and releases after 0.34 version 4,
-which 0.34.0 and older refuse. An export without dates or times of
+which 0.31.0 and older refuse, releases after 0.34 version 4, which
+0.34.0 and older refuse, and releases after 0.43 version 5, which
+0.43.0 and older refuse. An export without an index on `nocase(…)` or
+`noaccent(…)` reads the same as version 4: make its first line
+`{"$trunkdb_export":4}` to take it to 0.35.0 to 0.43.0. An export without dates or times of
 day in it reads the same as version 3: make its first line
 `{"$trunkdb_export":3}` to take it to 0.32.0 to 0.34.0. To take one to
 0.31.0 or older, make its first line `{"$trunkdb_export":2}` and drop

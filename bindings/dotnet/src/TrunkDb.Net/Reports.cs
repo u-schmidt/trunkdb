@@ -35,7 +35,26 @@ public sealed record CompactReport(ulong PagesBefore, ulong PagesAfter);
 public sealed record TransferSummary(ulong Collections, ulong Documents, bool Ended);
 
 /// <summary>An index of a collection.</summary>
-public sealed record IndexInfo(IReadOnlyList<string> Fields, bool Unique, bool Sparse);
+public sealed record IndexInfo(IReadOnlyList<IndexField> Fields, bool Unique, bool Sparse);
+
+/// <summary>A field of an index: a path, or text without its case or its accents (SPEC §215). A string is the path alone.</summary>
+/// <param name="Path">The field's path, as <c>address.city</c>.</param>
+/// <param name="Fold"><c>nocase</c>, <c>noaccent</c>, or null for the value as it is.</param>
+[System.Text.Json.Serialization.JsonConverter(typeof(IndexFieldConverter))]
+public readonly record struct IndexField(string Path, string? Fold = null)
+{
+    /// <summary>Text without its case: the index <c>nocase(path) = …</c> in a filter reads.</summary>
+    public static IndexField NoCase(string path) => new(path, "nocase");
+
+    /// <summary>Text without its case and accents: the index <c>noaccent(path) = …</c> and <c>order by noaccent(path)</c> read.</summary>
+    public static IndexField NoAccent(string path) => new(path, "noaccent");
+
+    /// <summary>The value at <paramref name="path"/> as it is.</summary>
+    public static implicit operator IndexField(string path) => new(path);
+
+    /// <summary>As an index's name has it: <c>name</c>, <c>nocase(name)</c>.</summary>
+    public override string ToString() => Fold is null ? Path : $"{Fold}({Path})";
+}
 
 /// <summary>An upsert: the document's id, and whether it was inserted rather than updated.</summary>
 public readonly record struct Upserted(DocId Id, bool Inserted);
@@ -80,7 +99,7 @@ public sealed record CollectionStats(
 
 /// <summary>An index's sizes.</summary>
 public sealed record IndexStats(
-    IReadOnlyList<string> Fields, bool Unique, bool Sparse, ulong Entries, ulong Pages, ulong Depth, ulong KeyBytes);
+    IReadOnlyList<IndexField> Fields, bool Unique, bool Sparse, ulong Entries, ulong Pages, ulong Depth, ulong KeyBytes);
 
 /// <summary>What opening recovered from the log.</summary>
 public sealed record RecoveredStats(ulong Pages, bool InMemory);

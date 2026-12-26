@@ -9,11 +9,13 @@ use crate::catalog::{Catalog, CollectionMeta, IndexMeta, IndexOptions};
 use crate::data::{self};
 use crate::document::{DocId, Document, encode_document, with_id};
 use crate::explain::Trace;
+use crate::fold::{Field, in_fold};
 use crate::index::{BTreeIndex, Index, KeyRange, key};
 use crate::names::FieldNames;
 use crate::query::{Filter, Update};
 use crate::storage::{PageId, PageStore, RecordLocation};
 use crate::txn::WriteOp;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 impl<'a> Scope<'a> {
@@ -364,16 +366,16 @@ fn old_document(
 /// index (§44) leaves out the null values — on several fields, the key
 /// of a document null in all of them.
 pub(crate) fn index_keys(doc: &Document, index: &IndexMeta, id: DocId) -> Vec<Vec<u8>> {
-    let kept = |value: &&Document| !(index.sparse && matches!(value, Document::Null));
+    let kept = |value: &Document| !(index.sparse && matches!(value, Document::Null));
     let mut keys: Vec<Vec<u8>> = match index.single() {
-        Some(field) => crate::query::values_at(doc, field)
+        Some(field) => crate::query::values_at(doc, &field.path)
             .into_iter()
-            .filter(kept)
-            .filter_map(|value| key::secondary(value, id))
+            .filter(|value| kept(value))
+            .filter_map(|value| key::secondary(&in_fold(field.fold, value), id))
             .collect(),
         None => {
             let values = field_values(doc, index);
-            match values.iter().any(kept) {
+            match values.iter().any(|value| kept(value)) {
                 true => vec![key::compound(&values, id)],
                 false => Vec::new(),
             }
@@ -384,12 +386,13 @@ pub(crate) fn index_keys(doc: &Document, index: &IndexMeta, id: DocId) -> Vec<Ve
     keys
 }
 
-/// The values a compound index's key encodes, one per field.
-fn field_values<'a>(doc: &'a Document, index: &IndexMeta) -> Vec<&'a Document> {
+/// The values a compound index's key encodes, one per field, each in its
+/// field's fold (SPEC §215.2).
+fn field_values<'a>(doc: &'a Document, index: &IndexMeta) -> Vec<Cow<'a, Document>> {
     index
         .fields
         .iter()
-        .map(|field| crate::query::value_or_null(doc, field))
+        .map(|field| in_fold(field.fold, crate::query::value_or_null(doc, &field.path)))
         .collect()
 }
 
@@ -405,14 +408,15 @@ fn field_values<'a>(doc: &'a Document, index: &IndexMeta) -> Vec<&'a Document> {
 pub(crate) fn unique_tuples<'a>(
     doc: &'a Document,
     index: &IndexMeta,
-) -> Vec<(Vec<u8>, Vec<&'a Document>)> {
+) -> Vec<(Vec<u8>, Vec<Cow<'a, Document>>)> {
     let comparable =
         |value: &Document| !matches!(value, Document::Null) && key::encode_value(value).is_some();
     match index.single() {
-        Some(field) => crate::query::values_at(doc, field)
+        Some(field) => crate::query::values_at(doc, &field.path)
             .into_iter()
             .filter(|value| comparable(value))
-            .map(|value| (key::encode_value(value).expect("comparable"), vec![value]))
+            .map(|value| in_fold(field.fold, value))
+            .map(|value| (key::encode_value(&value).expect("comparable"), vec![value]))
             .collect(),
         None => {
             let values = field_values(doc, index);
@@ -426,8 +430,9 @@ pub(crate) fn unique_tuples<'a>(
 
 /// Two `unique_tuples` tuples collide: every value equal as a filter's
 /// `Eq` sees it.
-pub(crate) fn same_values(a: &[&Document], b: &[&Document]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| crate::values::equal(a, b))
+pub(crate) fn same_values<A: Borrow<Document>, B: Borrow<Document>>(a: &[A], b: &[B]) -> bool {
+    a.len() == b.len()
+        && (a.iter().zip(b)).all(|(a, b)| crate::values::equal(a.borrow(), b.borrow()))
 }
 
 /// Brings every secondary index from a document's `old` state to its
@@ -521,7 +526,7 @@ fn check_unique(
     index: &IndexMeta,
     id: DocId,
     value_part: &[u8],
-    values: &[&Document],
+    values: &[Cow<Document>],
 ) -> crate::Result<()> {
     let tree = BTreeIndex::new(index.root);
     for (entry, loc) in tree.range(store, &KeyRange::prefixed(value_part))? {
@@ -554,7 +559,7 @@ pub(super) fn build_index(
     catalog: &mut Catalog,
     store: &mut dyn PageStore,
     collection: &str,
-    fields: &[String],
+    fields: &[Field],
     options: IndexOptions,
 ) -> crate::Result<bool> {
     if let Some(existing) = catalog
@@ -711,14 +716,14 @@ pub(super) fn stale_indexes<'c>(
 /// `ids`: an entry it lacks, or holds as a value nothing orders, if the
 /// index was built before format 13 (SPEC §166), or 10 for ids (§62).
 fn keyed_since(doc: &Document, index: &IndexMeta, ids: bool) -> bool {
-    let new = |value: &&Document| match value {
+    let new = |value: &Document| match value {
         Document::Binary(_) => true,
         Document::Id(_) => ids,
         _ => false,
     };
     match index.single() {
-        Some(field) => crate::query::values_at(doc, field).iter().any(new),
-        None => field_values(doc, index).iter().any(new),
+        Some(field) => (crate::query::values_at(doc, &field.path).iter()).any(|value| new(value)),
+        None => field_values(doc, index).iter().any(|value| new(value)),
     }
 }
 

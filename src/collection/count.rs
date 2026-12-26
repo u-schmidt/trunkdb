@@ -259,10 +259,10 @@ impl<'a> Scope<'a> {
         // what it reads (SPEC §126.4).
         let conditions = aggregate.column_filters();
         let holds = |index: &IndexMeta| {
-            !index.fields.iter().any(|f| crate::query::is_multi(f))
+            !index.fields.iter().any(|f| crate::query::is_multi(&f.path))
                 && paths
                     .iter()
-                    .all(|path| index.fields.iter().any(|f| f == path))
+                    .all(|path| index.fields.iter().any(|f| *f == **path))
                 && (conditions.iter().flatten())
                     .all(|condition| Covering::new(condition, Some(index), false).is_some())
         };
@@ -280,7 +280,8 @@ impl<'a> Scope<'a> {
             let group_count = aggregate.group_by.len();
             let leading = |index: &IndexMeta| {
                 index.fields.len() >= group_count
-                    && (index.fields[..group_count].iter()).all(|f| aggregate.group_by.contains(f))
+                    && (index.fields[..group_count].iter())
+                        .all(|f| aggregate.group_by.iter().any(|path| *f == **path))
             };
             let mut candidates: Vec<&IndexMeta> = indexes
                 .iter()
@@ -318,7 +319,7 @@ impl<'a> Scope<'a> {
             (range.index, range.range.clone(), range.by.clone(), plan)
         };
         let fields = index.fields.len();
-        let at = |path: &str| index.fields.iter().position(|f| f == path).expect("held");
+        let at = |path: &str| index.fields.iter().position(|f| *f == *path).expect("held");
         let group_at: Vec<usize> = aggregate.group_by.iter().map(|p| at(p)).collect();
         let column_at: Vec<Option<usize>> = (aggregate.columns.iter())
             .map(|c| c.path.as_deref().map(at))
@@ -589,7 +590,12 @@ impl<'a> Scope<'a> {
             None => (meta.index_root, KeyRange::everything(), None),
             Some(mut ranges) if ranges.len() == 1 => {
                 let range = ranges.pop().expect("one");
-                if range.index.fields.iter().any(|f| crate::query::is_multi(f)) {
+                if range
+                    .index
+                    .fields
+                    .iter()
+                    .any(|f| crate::query::is_multi(&f.path))
+                {
                     return Ok(None);
                 }
                 (range.index.root, range.range, Some(range.index))

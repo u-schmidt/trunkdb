@@ -501,7 +501,7 @@ fn indexes_list_their_fields_and_options() {
         .unwrap()
         .into_iter()
         .map(|index| {
-            let fields = index.fields().to_vec();
+            let fields = paths_of(&index);
             (index.name(), fields, index.is_unique(), index.is_sparse())
         })
         .collect();
@@ -1238,7 +1238,7 @@ fn explained(docs: &Collection<Document>, f: &Filter) -> QueryPlan {
     // names, and isn't multikey.
     let indexes = docs.indexes().unwrap();
     for (i, read) in run.reads.iter().enumerate() {
-        let fields: Vec<String> = match read.index.as_str() {
+        let fields: Vec<Field> = match read.index.as_str() {
             "_id" => Vec::new(),
             name => indexes
                 .iter()
@@ -1246,7 +1246,9 @@ fn explained(docs: &Collection<Document>, f: &Filter) -> QueryPlan {
                 .map(|index| index.fields().to_vec())
                 .unwrap(),
         };
-        let multi = fields.iter().any(|field| crate::query::is_multi(field));
+        let multi = fields
+            .iter()
+            .any(|field| crate::query::is_multi(&field.path));
         let covers = !multi && f.covered_by(&fields, false).is_some();
         // Ids looked up beside a range make a union of several
         // indexes too (SPEC §164), the primary among them.
@@ -1378,7 +1380,7 @@ fn selection_agrees(docs: &Collection<Document>, f: &Filter, rng: &mut XorShift)
     let chosen: Vec<String> = match rng.below(2) {
         0 if !indexes.is_empty() => {
             let index = &indexes[rng.below(indexes.len())];
-            let mut fields: Vec<String> = index.fields().to_vec();
+            let mut fields = paths_of(index);
             fields.truncate(1 + rng.below(fields.len()));
             fields
         }
@@ -1487,6 +1489,11 @@ fn selection_agrees(docs: &Collection<Document>, f: &Filter, rng: &mut XorShift)
     selected.stats.from_entries
 }
 
+/// The paths of an index's fields, whatever their folds.
+fn paths_of(index: &IndexInfo) -> Vec<String> {
+    index.fields().iter().map(|f| f.path.clone()).collect()
+}
+
 /// SPEC §107: a random aggregate of what `f` finds gives, through
 /// `aggregate` and a `View`, what `Aggregate::apply` gives on `find`'s
 /// documents; half the time on one index's fields, which its entries
@@ -1498,7 +1505,7 @@ fn aggregate_agrees(docs: &Collection<Document>, f: &Filter, rng: &mut XorShift)
     let pool: Vec<String> = match rng.below(2) {
         0 if !indexes.is_empty() => {
             let index = &indexes[rng.below(indexes.len())];
-            index.fields().to_vec()
+            paths_of(index)
         }
         _ => selectable(docs, &whole),
     };
@@ -1692,7 +1699,7 @@ fn selectable(docs: &Collection<Document>, found: &[(DocId, Document)]) -> Vec<S
         }
     }
     for index in docs.indexes().unwrap() {
-        paths.extend(index.fields().iter().cloned());
+        paths.extend(paths_of(&index));
     }
     paths.sort();
     paths.dedup();

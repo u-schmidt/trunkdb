@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::changes::ChangeLog;
 use crate::decode::{take, take_u8, take_u64};
+use crate::fold::{Field, Fold};
 use crate::free_space::FreeSpace;
 use crate::names::FieldNames;
 use crate::storage::{PageId, PageStore, PageType, SlottedPage};
@@ -33,6 +34,11 @@ const KIND_COUNTED_INDEX: u8 = 5;
 /// `[u8 kind = 4][u32 first number]`, then each name as `[u8
 /// length][name]`, numbered on from the first.
 const KIND_FIELD_NAMES: u8 = 4;
+/// An index with a field in a fold (SPEC §215.5): kind 3's flags and
+/// fields, each field with a byte for its fold, and what kind 5 counts,
+/// if `FLAG_COUNTED` says so.
+const KIND_FOLDED_INDEX: u8 = 6;
+const FLAG_COUNTED: u8 = 4;
 /// Most bytes of names in one cell: a batch adding more writes several.
 const NAMES_PER_CELL: usize = 1024;
 
@@ -50,7 +56,7 @@ pub struct CollectionMeta {
 /// (SPEC §42) — or on several, a compound index (SPEC §43).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexMeta {
-    pub fields: Vec<String>,
+    pub fields: Vec<Field>,
     pub root: PageId,
     /// No two documents may have equal non-null values in the field
     /// (SPEC §33) — in all of a compound index's fields at once (§43.4).
@@ -87,23 +93,20 @@ pub struct IndexOptions {
 /// fields, and the options it was built with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexInfo {
-    fields: Vec<String>,
+    fields: Vec<Field>,
     options: IndexOptions,
 }
 
 impl IndexInfo {
     /// Its fields: one, or several for a compound index (SPEC §43).
-    pub fn fields(&self) -> &[String] {
+    pub fn fields(&self) -> &[Field] {
         &self.fields
     }
 
     /// How lists and errors name it: its field, or a compound index's
     /// fields in parentheses, `(status, created)`.
     pub fn name(&self) -> String {
-        match &self.fields[..] {
-            [single] => single.clone(),
-            fields => format!("({})", fields.join(", ")),
-        }
+        crate::fold::names(&self.fields)
     }
 
     /// The options it was built with.
@@ -163,10 +166,7 @@ impl IndexMeta {
     /// How lists and errors name it: its field, or a compound index's
     /// fields in parentheses, `(status, created)`.
     pub fn name(&self) -> String {
-        match self.fields.as_slice() {
-            [field] => field.clone(),
-            fields => format!("({})", fields.join(", ")),
-        }
+        crate::fold::names(&self.fields)
     }
 
     pub fn is_compound(&self) -> bool {
@@ -177,7 +177,7 @@ impl IndexMeta {
     /// §181).
     pub(crate) fn counts_left_out(&self) -> bool {
         self.single()
-            .is_some_and(|field| !crate::query::is_multi(field))
+            .is_some_and(|field| !crate::query::is_multi(&field.path))
     }
 
     /// Whether `doc` is one `left_out` counts: its value at the field is
@@ -185,11 +185,11 @@ impl IndexMeta {
     /// by a scan (SPEC §181). `false` for an index that doesn't count.
     pub(crate) fn leaves_out(&self, doc: &crate::Document) -> bool {
         self.counts_left_out()
-            && crate::values::is_unordered(crate::query::value_or_null(doc, &self.fields[0]))
+            && crate::values::is_unordered(crate::query::value_or_null(doc, &self.fields[0].path))
     }
 
     /// The field of a one-field index.
-    pub fn single(&self) -> Option<&str> {
+    pub fn single(&self) -> Option<&Field> {
         match self.fields.as_slice() {
             [field] => Some(field),
             _ => None,
@@ -501,11 +501,11 @@ impl Catalog {
         &mut self,
         store: &mut dyn PageStore,
         collection: &str,
-        fields: &[String],
+        fields: &[Field],
         options: IndexOptions,
     ) -> Result<IndexMeta> {
         for field in fields {
-            check_len("field name", field, MAX_FIELD_NAME_LEN)?;
+            check_len("field name", &field.path, MAX_FIELD_NAME_LEN)?;
         }
         assert!(self.collections.contains_key(collection));
         assert!(!self.indexes(collection).iter().any(|i| i.fields == fields));
@@ -534,7 +534,7 @@ impl Catalog {
         &mut self,
         store: &mut dyn PageStore,
         collection: &str,
-        fields: &[String],
+        fields: &[Field],
     ) -> Result<Option<IndexMeta>> {
         let Some(list) = self.indexes.get_mut(collection) else {
             return Ok(None);
@@ -850,6 +850,9 @@ fn encode_collection(name: &str, meta: &CollectionMeta) -> Vec<u8> {
 /// 3 has: the count at the same place whatever it is.
 fn encode_index(collection: &str, index: &IndexMeta) -> Vec<u8> {
     let mut buffer = Vec::with_capacity(20 + collection.len() + 256 * index.fields.len());
+    if index.fields.iter().any(|field| field.fold.is_some()) {
+        return encode_folded_index(collection, index);
+    }
     let plain = !index.is_compound() && !index.sparse;
     buffer.push(match (index.left_out, plain, index.unique) {
         (Some(_), ..) => KIND_COUNTED_INDEX,
@@ -863,15 +866,42 @@ fn encode_index(collection: &str, index: &IndexMeta) -> Vec<u8> {
     if let Some(left_out) = index.left_out {
         buffer.extend_from_slice(&left_out.to_le_bytes());
     } else if plain {
-        buffer.extend_from_slice(index.fields[0].as_bytes());
+        buffer.extend_from_slice(index.fields[0].path.as_bytes());
         return buffer;
     }
     let flag = |set: bool, flag: u8| if set { flag } else { 0 };
     buffer.push(flag(index.unique, FLAG_UNIQUE) | flag(index.sparse, FLAG_SPARSE));
     buffer.push(index.fields.len() as u8);
     for field in &index.fields {
-        buffer.push(field.len() as u8);
-        buffer.extend_from_slice(field.as_bytes());
+        buffer.push(field.path.len() as u8);
+        buffer.extend_from_slice(field.path.as_bytes());
+    }
+    buffer
+}
+
+/// The cell of an index with a field in a fold (SPEC §215.5): `[u8 kind =
+/// 6][u64 root][u8 collection name length][collection name][u8 flags]`,
+/// `[u64 left_out]` if it counts what it leaves out, `[u8 count]` and each
+/// field as `[u8 fold][u8 length][field name]`.
+fn encode_folded_index(collection: &str, index: &IndexMeta) -> Vec<u8> {
+    let mut buffer = vec![KIND_FOLDED_INDEX];
+    buffer.extend_from_slice(&index.root.to_le_bytes());
+    buffer.push(collection.len() as u8);
+    buffer.extend_from_slice(collection.as_bytes());
+    let flag = |set: bool, flag: u8| if set { flag } else { 0 };
+    buffer.push(
+        flag(index.unique, FLAG_UNIQUE)
+            | flag(index.sparse, FLAG_SPARSE)
+            | flag(index.left_out.is_some(), FLAG_COUNTED),
+    );
+    if let Some(left_out) = index.left_out {
+        buffer.extend_from_slice(&left_out.to_le_bytes());
+    }
+    buffer.push(index.fields.len() as u8);
+    for field in &index.fields {
+        buffer.push(field.fold.map_or(0, Fold::number));
+        buffer.push(field.path.len() as u8);
+        buffer.extend_from_slice(field.path.as_bytes());
     }
     buffer
 }
@@ -910,7 +940,7 @@ fn decode_entry(cell: &[u8]) -> std::io::Result<Entry> {
             Ok(Entry::Index(
                 utf8(collection)?,
                 IndexMeta {
-                    fields: vec![utf8(rest)?],
+                    fields: vec![utf8(rest)?.into()],
                     root,
                     unique: kind == KIND_UNIQUE_INDEX,
                     sparse: false,
@@ -918,22 +948,40 @@ fn decode_entry(cell: &[u8]) -> std::io::Result<Entry> {
                 },
             ))
         }
-        kind @ (KIND_INDEX_WITH_FLAGS | KIND_COUNTED_INDEX) => {
+        kind @ (KIND_INDEX_WITH_FLAGS | KIND_COUNTED_INDEX | KIND_FOLDED_INDEX) => {
             let name_len = take_u8(&mut rest, "an index's collection name")? as usize;
             let collection = take(&mut rest, name_len, "an index's collection name")?;
-            let left_out = match kind {
+            let folded = kind == KIND_FOLDED_INDEX;
+            let mut left_out = match kind {
                 KIND_COUNTED_INDEX => Some(take_u64(&mut rest, "an index's count left out")?),
                 _ => None,
             };
             let flags = take_u8(&mut rest, "an index's flags")?;
-            if flags & !(FLAG_UNIQUE | FLAG_SPARSE) != 0 {
+            let known = FLAG_UNIQUE | FLAG_SPARSE | if folded { FLAG_COUNTED } else { 0 };
+            if flags & !known != 0 {
                 return Err(corrupt(format!("unknown index flags {flags:#04x}")));
+            }
+            if flags & FLAG_COUNTED != 0 {
+                left_out = Some(take_u64(&mut rest, "an index's count left out")?);
             }
             let count = take_u8(&mut rest, "an index's field count")?;
             let mut fields = Vec::with_capacity(count as usize);
             for _ in 0..count {
+                let fold = match folded {
+                    true => match take_u8(&mut rest, "an index field's fold")? {
+                        0 => None,
+                        number => Some(Fold::numbered(number).ok_or_else(|| {
+                            corrupt(format!("an index field has unknown fold {number}"))
+                        })?),
+                    },
+                    false => None,
+                };
                 let len = take_u8(&mut rest, "an index's field")? as usize;
-                fields.push(utf8(take(&mut rest, len, "an index's field")?)?);
+                let path = utf8(take(&mut rest, len, "an index's field")?)?;
+                fields.push(Field { path, fold });
+            }
+            if folded && fields.iter().all(|field| field.fold.is_none()) {
+                return Err(corrupt("an index of fields in a fold has none".into()));
             }
             let index = IndexMeta {
                 fields,
@@ -1063,8 +1111,8 @@ mod tests {
         assert_eq!(catalog.get("posts").unwrap().current_data_page, 0);
     }
 
-    fn fields(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| n.to_string()).collect()
+    fn fields(names: &[&str]) -> Vec<Field> {
+        names.iter().copied().map(Field::from).collect()
     }
 
     const PLAIN: IndexOptions = IndexOptions {
@@ -1198,6 +1246,69 @@ mod tests {
             err.to_string().contains("unknown index flags 0x06"),
             "{err}"
         );
+    }
+
+    /// An index's fields and options, root 9.
+    fn folded(fields: Vec<Field>, options: IndexOptions, left_out: Option<u64>) -> IndexMeta {
+        IndexMeta {
+            fields,
+            root: 9,
+            unique: options.unique,
+            sparse: options.sparse,
+            left_out,
+        }
+    }
+
+    /// A field's fold is read back, with the options and the count beside
+    /// it (SPEC §215.5), and only an index with one is written so. The
+    /// numbers are the file's: they never change.
+    #[test]
+    fn index_cells_carry_a_field_s_fold() {
+        use crate::{noaccent, nocase};
+        assert_eq!((Fold::Case.number(), Fold::Accent.number()), (1, 2));
+        for options in [PLAIN, UNIQUE, SPARSE, BOTH] {
+            for (list, left_out) in [
+                (vec![nocase("a.b")], Some(u64::MAX - 1)),
+                (vec![noaccent("a")], None),
+                (vec![nocase("a[*]")], None),
+                (vec!["a".into(), noaccent("a"), nocase("b")], None),
+            ] {
+                let index = folded(list, options.clone(), left_out);
+                let cell = encode_index("users", &index);
+                assert_eq!(cell[0], KIND_FOLDED_INDEX);
+                let Entry::Index(collection, decoded) = decode_entry(&cell).unwrap() else {
+                    panic!("an index cell decodes as an index");
+                };
+                assert_eq!((collection.as_str(), &decoded), ("users", &index));
+            }
+        }
+        let cell = encode_index("users", &folded(vec!["a".into(), nocase("b")], PLAIN, None));
+        assert!(cell.ends_with(&[0, 2, 0, 1, b'a', 1, 1, b'b']), "{cell:?}");
+
+        let flags = 10 + "users".len();
+        let damaged = |at: usize, byte: u8| {
+            let mut cell = cell.clone();
+            cell[at] = byte;
+            match decode_entry(&cell) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("{at} = {byte} decoded"),
+            }
+        };
+        assert!(damaged(flags, 8).contains("unknown index flags 0x08"));
+        assert!(damaged(cell.len() - 3, 3).contains("unknown fold 3"));
+        assert!(damaged(cell.len() - 3, 0).contains("fields in a fold has none"));
+        let counted = encode_index(
+            "users",
+            &folded(vec!["a".into(), nocase("b")], PLAIN, Some(1)),
+        );
+        let Err(error) = decode_entry(&counted) else {
+            panic!("several fields can't count");
+        };
+        assert!(error.to_string().contains("only an index on one field"));
+        // Kind 3 has no such count.
+        let mut plain = encode_index("users", &folded(fields(&["a", "b"]), PLAIN, None));
+        plain[flags] = FLAG_COUNTED;
+        assert!(decode_entry(&plain).is_err());
     }
 
     /// A one-field index's count of documents left out (SPEC §181) is
@@ -1429,6 +1540,17 @@ mod tests {
                 ),
                 10 + "users".len() + 2,
             ),
+            (
+                encode_index(
+                    "users",
+                    &folded(vec!["a".into(), crate::nocase("b")], BOTH, None),
+                ),
+                10 + "users".len() + 2,
+            ),
+            (
+                encode_index("users", &folded(vec![crate::nocase("b")], PLAIN, Some(7))),
+                10 + "users".len() + 10,
+            ),
         ];
         for (cell, fixed) in cells {
             assert!(decode_entry(&cell).is_ok());
@@ -1453,13 +1575,13 @@ mod tests {
             .create_index(
                 &mut store,
                 &longest,
-                &["f".repeat(MAX_FIELD_NAME_LEN)],
+                &["f".repeat(MAX_FIELD_NAME_LEN).into()],
                 PLAIN,
             )
             .unwrap();
         let too_long = "f".repeat(MAX_FIELD_NAME_LEN + 1);
         let Err(crate::Error::Io(err)) =
-            catalog.create_index(&mut store, &longest, &[too_long], PLAIN)
+            catalog.create_index(&mut store, &longest, &[too_long.into()], PLAIN)
         else {
             panic!("an overlong field name must be an I/O InvalidInput error");
         };

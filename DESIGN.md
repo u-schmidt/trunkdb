@@ -157,11 +157,12 @@ cell is long enough for its entry [§55](spec/55-fuzzing.md).
 themselves, and allocation takes from it first [§7](spec/07-page-layout.md). The file doesn't
 shrink until a compaction [§41](spec/41-compaction.md).
 
-**The format version** is 17 [§21.2](spec/21-an-exclusive-file-lock-and-a-format-version.md) [§59](spec/59-a-struct-carries-its-own-id.md) [§62](spec/62-an-index-key-for-ids.md) [§69](spec/69-a-date-time-type.md) [§95](spec/95-only-objects.md) [§166](spec/166-binary-in-indexes-in-the-order-of-its-bytes.md) [§170](spec/170-field-names-stored-once.md) [§171](spec/171-index-leaves-stored-after-an-anchor.md) [§173](spec/173-a-date-and-a-time-of-day.md) [§181](spec/181-documents-an-index-leaves-out-counted.md) [§187](spec/187-readers-beside-a-writer-built.md). A build opens its own format and
-the older ones that are valid files of it (6 to 16), and an open that
+**The format version** is 18 [§21.2](spec/21-an-exclusive-file-lock-and-a-format-version.md) [§59](spec/59-a-struct-carries-its-own-id.md) [§62](spec/62-an-index-key-for-ids.md) [§69](spec/69-a-date-time-type.md) [§95](spec/95-only-objects.md) [§166](spec/166-binary-in-indexes-in-the-order-of-its-bytes.md) [§170](spec/170-field-names-stored-once.md) [§171](spec/171-index-leaves-stored-after-an-anchor.md) [§173](spec/173-a-date-and-a-time-of-day.md) [§181](spec/181-documents-an-index-leaves-out-counted.md) [§187](spec/187-readers-beside-a-writer-built.md) [§215](spec/215-an-index-on-a-fold.md). A build opens its own format and
+the older ones that are valid files of it (6 to 17), and an open that
 writes stamps them with the current one; it refuses newer ones, and
 older ones that need converting. 17 changed no page: it says that
-whoever opens the file has to know the lock files of §3. Opening a 6–9 file with secondary indexes checks
+whoever opens the file has to know the lock files of §3. 18 lets an
+index keep a field in a fold, in a catalog cell of its own kind. Opening a 6–9 file with secondary indexes checks
 them once and rebuilds any that a document holds an id in, since ids
 had no key before 10 [§62](spec/62-an-index-key-for-ids.md). Opening a 6–11 file checks that every document
 is an object, by its type byte, and refuses the file, unchanged, if one
@@ -362,7 +363,7 @@ the first of a chain of overflow pages [§26](spec/26-overflow-pages-and-u32-len
 
 **The catalog** (page 1) holds a cell per collection (its primary
 index root, its current data page, its name), one per index (its
-fields, root and flags: unique, sparse; for one on a field without
+fields, each with its fold if any [§215](spec/215-an-index-on-a-fold.md), root and flags: unique, sparse; for one on a field without
 `[*]`, how many documents it leaves out of its order, rewritten in
 place when a write changes it) [§9](spec/09-catalog.md) [§28](spec/28-secondary-indexes.md) [§44](spec/44-sparse-indexes.md) [§181](spec/181-documents-an-index-leaves-out-counted.md), and the
 field-name dictionary's cells [§170](spec/170-field-names-stored-once.md). It's read at
@@ -440,8 +441,8 @@ limit and a selection, applied in that order [§72](spec/72-skip-for-paging.md)
 - **text without case or accents:** a path in a fold, `nocase(name)` or
   `noaccent(name)`, in these comparisons and in a sort; both sides
   folded, character by character, by tables of trunkdb's own (`fold/`),
-  which `contains` uses too; no index serves one yet
-  [§214](spec/214-text-compared-without-case-or-accents.md);
+  which `contains` uses too [§214](spec/214-text-compared-without-case-or-accents.md); an index on the same fold serves them
+  [§215](spec/215-an-index-on-a-fold.md);
 - **comparisons with the clock**, `older_than`, `newer_than` and
   `against_now`, `last_seen < now - 10m` in the text: the time read once
   per read, then a comparison with that date-time, which an index
@@ -504,6 +505,13 @@ what it picked (`QueryPlan`):
   and ranked; with a limit only the best `skip + limit` are kept as
   they come, cut back by a selection, so memory stays small however
   many match [§154](spec/154-a-sort-by-a-key-of-the-applications-own.md) [§176](spec/176-a-sort-with-a-limit-kept-small.md).
+
+**A field in a fold,** `nocase(name)`, is to all of these a field of its
+own, equal to neither `name` nor `noaccent(name)`: an index on it has
+the folded values for keys, and serves conditions and sorts in that
+fold. Its entries decide those without the document, but never give the
+field's value, which the key has lost; a plain field's entries tell its
+folds too [§215](spec/215-an-index-on-a-fold.md).
 
 **A hint** names the index where the rules, blind to the data, pick
 the wrong one [§132](spec/132-a-hint-in-the-query.md): `use_index(fields)`, or `no_index()` to scan.
@@ -886,7 +894,8 @@ eight 3.5 times.
   lacks kept by tags (`{"$id": ...}`, `{"$binary": ...}`, `{"$date":
   "<RFC 3339>"}`, `{"$date": "2026-11-07"}`, `{"$time": "14:05:00"}`),
   so an export is a readable backup and the path between file formats
-  [§30](spec/30-export-and-import-as-json-lines.md). Exports are format 4 since `$time`; an import reads
+  [§30](spec/30-export-and-import-as-json-lines.md). Exports are format 5 since an index's field can have a fold
+  [§215](spec/215-an-index-on-a-fold.md), 4 since `$time`; an import reads
   formats 1 to 3 too [§69](spec/69-a-date-time-type.md) [§165](spec/165-backups-a-user-can-trust.md) [§173](spec/173-a-date-and-a-time-of-day.md).
 
 ## 12. Performance
@@ -963,7 +972,7 @@ cd bench && cargo run --release --bin long_read     # one long snapshot beside s
 cd bench && cargo run --release --bin select        # reads with a selection (§106)
 cd bench && cargo run --release --bin aggregate     # aggregates by group (§107, §126)
 cd bench && cargo run --release --bin trunc         # groups by a cut date-time (§211, §212)
-cd bench && cargo run --release --bin folds         # conditions and sorts through a fold (§214)
+cd bench && cargo run --release --bin folds         # conditions and sorts through a fold, with and without an index (§214, §215)
 ```
 
 Each gap had a measured cause, fixed one at a time:

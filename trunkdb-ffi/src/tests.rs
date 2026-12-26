@@ -392,7 +392,47 @@ fn indexes_and_what_they_refuse() {
     assert!(dropped);
     ok(unsafe { trunkdb_index_drop(db.db, users.as_ptr(), c("email").as_ptr(), &mut dropped) });
     assert!(!dropped);
-    for bad in ["[1]", "{}", "", r#"{"a": 1}"#] {
+
+    // A field in a fold (SPEC §215.6), alone and beside a plain one.
+    let folded = r#"[{"nocase": "email"}]"#;
+    for fields in [
+        r#"{"nocase": "email"}"#,
+        r#"["team", {"noaccent": "name"}]"#,
+    ] {
+        ok(unsafe {
+            trunkdb_index_ensure(
+                db.db,
+                users.as_ptr(),
+                c(fields).as_ptr(),
+                null(),
+                &mut created,
+            )
+        });
+        assert!(created, "{fields}");
+    }
+    ok(unsafe { trunkdb_indexes(db.db, users.as_ptr(), &mut list) });
+    assert_eq!(
+        json(list),
+        serde_json::json!([
+            {"fields": ["team", "name"], "unique": false, "sparse": true},
+            {"fields": [{"nocase": "email"}], "unique": false, "sparse": false},
+            {"fields": ["team", {"noaccent": "name"}], "unique": false, "sparse": false},
+        ])
+    );
+    // A name with parentheses stays a name.
+    for (fields, there) in [("nocase(email)", false), (folded, true)] {
+        ok(unsafe { trunkdb_index_drop(db.db, users.as_ptr(), c(fields).as_ptr(), &mut dropped) });
+        assert_eq!(dropped, there, "{fields}");
+    }
+    for bad in [
+        "[1]",
+        "{}",
+        "",
+        r#"{"a": 1}"#,
+        r#"{"nocase": 1}"#,
+        r#"{"upper": "a"}"#,
+        r#"{"nocase": "a", "noaccent": "b"}"#,
+    ] {
         let code =
             unsafe { trunkdb_index_drop(db.db, users.as_ptr(), c(bad).as_ptr(), &mut dropped) };
         assert_eq!(fails(code, TRUNKDB_PARSE)["what"], "fields", "{bad}");

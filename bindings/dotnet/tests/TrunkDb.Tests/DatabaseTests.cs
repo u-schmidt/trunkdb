@@ -343,7 +343,7 @@ public sealed class DatabaseTests : IDisposable
         Assert.True(users.EnsureIndex("email", unique: true));
         Assert.False(users.EnsureIndex("email", unique: true));
         Assert.True(users.EnsureIndex(["team", "name"], sparse: true));
-        var indexes = users.Indexes().OrderBy(i => i.Fields[0]).ToList();
+        var indexes = users.Indexes().OrderBy(i => i.Fields[0].Path).ToList();
         Assert.Equal(2, indexes.Count);
         Assert.Equal(["email"], indexes[0].Fields);
         Assert.True(indexes[0].Unique);
@@ -363,6 +363,21 @@ public sealed class DatabaseTests : IDisposable
         Assert.True(users.DropIndex(["team", "name"]));
         Assert.False(users.DropIndex(["team", "name"]));
         Assert.Single(users.Indexes());
+
+        // Text without its case, alone and beside a plain field (SPEC §215).
+        Assert.True(users.EnsureIndex(IndexField.NoCase("name"), unique: true));
+        Assert.True(users.EnsureIndex(["team", IndexField.NoAccent("name")]));
+        Assert.Equal(["email", "nocase(name)", "team, noaccent(name)"], users.Indexes().Select(i => string.Join(", ", i.Fields)));
+        Assert.Contains("nocase(name)", users.Explain("nocase(name) = :n", new { n = "ADA" }));
+        Assert.False(users.DropIndex("nocase(name)"));
+        Assert.True(users.DropIndex(IndexField.NoCase("name")));
+
+        // Names in an array or a list of strings.
+        string[] names = ["team", "email"];
+        Assert.True(users.EnsureIndex(names, sparse: true));
+        Assert.False(users.EnsureIndex(names.ToList(), sparse: true));
+        Assert.True(users.DropIndex(names));
+        Assert.Throws<ArgumentNullException>(() => users.EnsureIndex((string[])null!));
     }
 
     [Fact]

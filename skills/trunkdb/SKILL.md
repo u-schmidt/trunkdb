@@ -147,8 +147,9 @@ read. Which conditions an index can serve is in `references/filters.md`;
 in short, `=`, ranges, `in`, `starts with`, `is null` and a regex
 beginning `^` and plain text (`matches "^Fix"`) can, while `!=`, `not
 in`, `not`, `contains`, any other regex, `exists` and a type (`is
-string`) read every document, and so does any condition or sort on
-`nocase(…)` or `noaccent(…)`. To speed up a query:
+string`) read every document. A condition or sort on `nocase(name)`
+needs an index on `nocase(name)`, one on `name` doesn't serve it, nor
+the other way round; the same for `noaccent`. To speed up a query:
 
 1. Run it with `--explain`. A `scan of every document` with many
    documents is what an index helps.
@@ -158,7 +159,8 @@ string`) read every document, and so does any condition or sort on
    several, the `=` field first, then the range's: `trunkdb index
    app.trunkdb tasks add status due` serves `status = "open" and due <
    …`, and `status in ("open", "late") and due < …` too, each status's
-   range of `due` read on its own.
+   range of `due` read on its own. For text in any case, quoted for the
+   shell: `trunkdb index app.trunkdb users add 'nocase(email)'`.
 4. Run `--explain` again and show the user the entries before and
    after. `count` has no `--explain`: explain the same filter with
    `find`.
@@ -184,7 +186,7 @@ collection is an error (exit 1), not an empty result.
   backup to make before anything changes the file, and the way to hand
   the data to another tool, but `fields` and `find` answer questions
   for a fraction of the output. An export is JSON Lines: a first line
-  `{"$trunkdb_export": 3}`, then for each collection a line
+  `{"$trunkdb_export": 5}`, then for each collection a line
   `{"$collection": "…", "$indexes": […]}` and one line per document,
   and last `{"$end": {"collections": n, "documents": n}}`;
   `trunkdb import <new file> <export>` makes a database of it again.

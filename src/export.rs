@@ -19,6 +19,7 @@
 use crate::catalog::IndexOptions;
 use crate::collection::get_or_create_meta;
 use crate::database::{Database, ReadGuard};
+use crate::fold::{Field, Fold};
 use crate::id::IdGenerator;
 use crate::index::{BTreeIndex, Index};
 use crate::json::{document_line, parse_document_line};
@@ -31,9 +32,9 @@ use std::path::{Path, PathBuf};
 /// The version of the export format itself — not the file format
 /// (SPEC §21.2), which an export deliberately doesn't depend on. 2 since
 /// `$date` (SPEC §69), 3 since the end line (§165), 4 since `$time` and
-/// `$date` holding a date alone (§173); an import reads 1 to 3 too,
-/// without them.
-const EXPORT_VERSION: u64 = 4;
+/// `$date` holding a date alone (§173), 5 since an index's field in a
+/// fold (§215.5); an import reads 1 to 4 too, without them.
+const EXPORT_VERSION: u64 = 5;
 /// The first version with an end line (SPEC §165.1).
 const ENDED_VERSION: u64 = 3;
 const OLDEST_EXPORT_VERSION: u64 = 1;
@@ -149,16 +150,16 @@ impl Database {
                 .indexes(name)
                 .iter()
                 .map(|index| {
-                    let fields = || index.fields.iter().map(|f| f.as_str().into()).collect();
+                    let fields = || index.fields.iter().map(field_line).collect();
                     if index.options() == IndexOptions::default() {
                         return match index.single() {
-                            Some(field) => Value::String(field.to_string()),
+                            Some(field) => field_line(field),
                             None => Value::Array(fields()),
                         };
                     }
                     let mut entry = Map::new();
                     match index.single() {
-                        Some(field) => entry.insert(FIELD_KEY.into(), field.into()),
+                        Some(field) => entry.insert(FIELD_KEY.into(), field_line(field)),
                         None => entry.insert(FIELDS_KEY.into(), Value::Array(fields())),
                     };
                     for (key, set) in [(UNIQUE_KEY, index.unique), (SPARSE_KEY, index.sparse)] {
@@ -611,7 +612,7 @@ impl Chunk {
 /// more in `parse_index`.
 struct CollectionHeader {
     name: String,
-    indexes: Vec<(Vec<String>, IndexOptions)>,
+    indexes: Vec<(Vec<Field>, IndexOptions)>,
 }
 
 impl CollectionHeader {
@@ -656,13 +657,37 @@ impl CollectionHeader {
     }
 }
 
-/// One `$indexes` entry: `"field"`, `["field", ...]` for a compound
-/// index (SPEC §43), or an object with `"field"` or `"fields"`, and
-/// `"unique"` and `"sparse"` (SPEC §44) as bools, both optional.
-fn parse_index(index: &Value) -> Result<(Vec<String>, IndexOptions), String> {
+/// An index's field in an `$indexes` entry: its path, or, in a fold,
+/// `{"nocase": path}` (SPEC §215.5).
+fn field_line(field: &Field) -> Value {
+    match field.fold {
+        None => field.path.as_str().into(),
+        Some(fold) => object([(fold.name(), field.path.as_str().into())]),
+    }
+}
+
+/// `field_line`'s field back; `None` for anything else.
+fn parse_field(value: &Value) -> Option<Field> {
+    match value {
+        Value::String(path) => Some(path.into()),
+        Value::Object(object) if object.len() == 1 => {
+            let (name, path) = object.iter().next()?;
+            Some(Field {
+                path: path.as_str()?.to_string(),
+                fold: Some(Fold::named(name)?),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// One `$indexes` entry: a field (`parse_field`), an array of them for a
+/// compound index (SPEC §43), or an object with `"field"` or `"fields"`,
+/// and `"unique"` and `"sparse"` (SPEC §44) as bools, both optional.
+fn parse_index(index: &Value) -> Result<(Vec<Field>, IndexOptions), String> {
     let wrong = || {
         format!(
-            "an `{INDEXES_KEY}` entry must be a field name, an array of them, or \
+            "an `{INDEXES_KEY}` entry must be a field (a name, or {{\"nocase\": name}}), an array of them, or \
              {{\"{FIELD_KEY}\" or \"{FIELDS_KEY}\": ..., \"{UNIQUE_KEY}\": true, \
              \"{SPARSE_KEY}\": true}}, got {index}"
         )
@@ -670,16 +695,18 @@ fn parse_index(index: &Value) -> Result<(Vec<String>, IndexOptions), String> {
     let names = |value: &Value| match value {
         Value::Array(values) => values
             .iter()
-            .map(|value| value.as_str().map(str::to_string))
-            .collect::<Option<Vec<String>>>(),
+            .map(parse_field)
+            .collect::<Option<Vec<Field>>>(),
         _ => None,
     };
+    if let Some(field) = parse_field(index) {
+        return Ok((vec![field], IndexOptions::default()));
+    }
     match index {
-        Value::String(field) => Ok((vec![field.clone()], IndexOptions::default())),
         Value::Array(_) => Ok((names(index).ok_or_else(wrong)?, IndexOptions::default())),
         Value::Object(object) => {
             let fields = match (object.get(FIELD_KEY), object.get(FIELDS_KEY)) {
-                (Some(Value::String(field)), None) => vec![field.clone()],
+                (Some(field), None) => vec![parse_field(field).ok_or_else(wrong)?],
                 (None, Some(fields)) => names(fields).ok_or_else(wrong)?,
                 _ => return Err(wrong()),
             };
@@ -1233,7 +1260,7 @@ mod tests {
         let collection = "{\"$collection\":\"c\"}\n";
         let cases: Vec<(String, usize, &str)> = vec![
             (String::new(), 1, "empty input"),
-            ("{\"$trunkdb_export\":5}\n".into(), 1, "version 5"),
+            ("{\"$trunkdb_export\":6}\n".into(), 1, "version 6"),
             ("{\"a\":1}\n".into(), 1, "first line must be"),
             (format!("{header}{{\"a\":1}}\n"), 2, "before the first"),
             (format!("{header}{collection}not json\n"), 3, "not JSON"),
@@ -1271,21 +1298,21 @@ mod tests {
             (
                 format!("{header}{{\"$collection\":\"c\",\"$indexes\":[{{\"unique\":true}}]}}\n"),
                 2,
-                "must be a field name",
+                "must be a field (a name",
             ),
             (
                 format!(
                     "{header}{{\"$collection\":\"c\",\"$indexes\":[{{\"field\":\"a\",\"unique\":1}}]}}\n"
                 ),
                 2,
-                "must be a field name",
+                "must be a field (a name",
             ),
             (
                 format!(
                     "{header}{{\"$collection\":\"c\",\"$indexes\":[{{\"field\":\"a\",\"sparse\":\"yes\"}}]}}\n"
                 ),
                 2,
-                "must be a field name",
+                "must be a field (a name",
             ),
         ];
         for (i, (text, line, needle)) in cases.iter().enumerate() {

@@ -191,10 +191,9 @@ fn refuse_duplicates(
             let tuples = unique_tuples(&doc, index);
             let under_key = tuples.iter().filter(|(v, _)| v == key::value_part(key));
             for (_, values) in under_key {
-                let collision = seen.iter().find(|(other_id, others)| {
-                    let others: Vec<&crate::Document> = others.iter().collect();
-                    *other_id != id && same_values(&others, values)
-                });
+                let collision = seen
+                    .iter()
+                    .find(|(other_id, others)| *other_id != id && same_values(others, values));
                 if let Some((existing, _)) = collision {
                     return Err(crate::Error::DuplicateValue {
                         collection: collection.to_string(),
@@ -203,7 +202,7 @@ fn refuse_duplicates(
                         existing: *existing,
                     });
                 }
-                seen.push((id, values.iter().map(|v| (*v).clone()).collect()));
+                seen.push((id, values.iter().map(|v| v.clone().into_owned()).collect()));
             }
         }
     }

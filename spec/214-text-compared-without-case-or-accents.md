@@ -5,7 +5,8 @@
 by`, read from documents. Finds, counts, updates, deletes, aggregates
 and live queries have them, and so do C#, Python and the command,
 through the text. The file format, the export and the ABI are unchanged.
-Step 2, an index on a fold, is designed in 214.9 and isn't built.
+Step 2, an index on a fold, was designed here (214.9) and is built in
+§215.
 
 Strings compare by their bytes (§28.1), so a list of names sorted by
 trunkdb reads wrong to a person: `Ulm`, `Zelt`, `erde`,
@@ -179,8 +180,8 @@ beside these, not for an update.
 - **`contains`** without a fold uses `nocase`'s table (214.8).
 
 ## 214.7 The planner
-No index holds folded keys, so none is looked up by a folded condition
-or walked for a folded sort. What the rest of the filter uses stays as
+As of step 1 no index holds folded keys (§215 adds them), so none is
+looked up by a folded condition or walked for a folded sort. What the rest of the filter uses stays as
 it was: `country = "DE" order by noaccent(name) limit 20` reads the
 German ones through an index on `country`, and sorts those; `order by
 kind, noaccent(name)` walks an index on `kind`, and sorts within each
@@ -204,7 +205,7 @@ for that, as for `contains`; the bytes alone don't tell (§104).
   characters such as `ς`, where it missed a match (214.2).
 
 ## 214.9 Step 2: an index on a fold
-**Designed, not built.** A section of its own when it is.
+**Built as designed, the same day: §215.** What follows is the design.
 
 ```rust
 users.ensure_unique_index(nocase("email"))?;
@@ -371,12 +372,12 @@ A second round, those four again and two new ones, was caught whole.
 
 ## 214.15 Limits
 - **No index:** every folded condition reads what the rest of the filter
-  leaves, up to the whole collection, until step 2.
+  leaves, up to the whole collection. Lifted by §215.
 - **Not a language's order** (214.11): `noaccent` is close to a German
   dictionary's, and wrong for Swedish or Turkish.
 - **`ü` in one character or two:** `u` followed by a combining mark
   isn't `ü` under `nocase`, as it isn't under `=`. Under `noaccent` both
   are `u`. macOS may hand out file names in the second form.
-- **Long strings, in step 2:** a key keeps about 1,000 bytes of a string
+- **Long strings, in an index on a fold (§215):** a key keeps about 1,000 bytes of a string
   (§28.1), of the folded one here. Beyond that the document decides, as
   today.

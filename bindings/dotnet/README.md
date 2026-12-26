@@ -38,6 +38,9 @@ class TaskItem
 - **A collection** is a name and the database: `db.Collection<T>(name)`,
   as cheap as that, nothing to close. `Update(task)` replaces the
   document whole, found by its `Id`.
+- **Indexes:** `tasks.EnsureIndex(["status", "due"])`; on text without
+  its case or accents, `users.EnsureIndex(IndexField.NoCase("email"),
+  unique: true)`, which `nocase(email) = :e` reads.
 - **Changing many at once,** `UpdateMany(filter, update)`, takes
   MongoDB's operators as JSON, `{"$inc": {"hits": 1}}`.
 - **Documents** go through System.Text.Json, camelCase by default; pass

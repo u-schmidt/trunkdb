@@ -1389,7 +1389,7 @@ fn index_the_old_way(
             other => other,
         }
     }
-    let fields = fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let fields: Vec<crate::Field> = fields.iter().copied().map(Into::into).collect();
     db.transact(|catalog, store| {
         let existing = catalog
             .indexes(collection)
@@ -1509,7 +1509,7 @@ fn opening_an_older_file_keys_the_ids_its_indexes_lack() {
     let reads = records_read(|| opened = Some(Database::open(&path).unwrap()));
     assert!(reads >= 901, "every document checked, and read to rebuild");
     let db = opened.unwrap();
-    assert_eq!(db.file_info().unwrap().format_version, 17);
+    assert_eq!(db.file_info().unwrap().format_version, 18);
     assert!(db.check().unwrap().is_ok());
     let cars = db.collection::<Document>("cars");
     assert_eq!(
@@ -1552,7 +1552,7 @@ fn opening_an_older_file_keys_the_ids_its_indexes_lack() {
     drop((notes, db));
     crate::storage::rewrite_format_version(&unkeyed, 9);
     let db = Database::open(&unkeyed).unwrap();
-    assert_eq!(db.file_info().unwrap().format_version, 17);
+    assert_eq!(db.file_info().unwrap().format_version, 18);
     drop(db);
     let reads = records_read(|| drop(Database::open(&unkeyed).unwrap()));
     assert_eq!(reads, 0);
@@ -1567,7 +1567,7 @@ fn opening_an_older_file_keys_the_ids_its_indexes_lack() {
     drop(db);
     crate::storage::rewrite_format_version(&plain, 9);
     let db = Database::open(&plain).unwrap();
-    assert_eq!(db.file_info().unwrap().format_version, 17);
+    assert_eq!(db.file_info().unwrap().format_version, 18);
 }
 
 /// Stores `doc` in `collection` past the check that it is an object,
@@ -1614,7 +1614,7 @@ fn an_older_file_of_objects_is_stamped_at_its_first_open() {
     drop(read_only(&path).unwrap());
     assert_eq!(format_on_disk(&path), 11, "a read-only open writes nothing");
     let db = Database::open(&path).unwrap();
-    assert_eq!(db.file_info().unwrap().format_version, 17);
+    assert_eq!(db.file_info().unwrap().format_version, 18);
     assert_eq!(
         db.collection::<Document>("docs")
             .count(Filter::new())
@@ -1622,14 +1622,14 @@ fn an_older_file_of_objects_is_stamped_at_its_first_open() {
         301
     );
     drop(db);
-    assert_eq!(format_on_disk(&path), 17);
+    assert_eq!(format_on_disk(&path), 18);
 
     // An empty file is stamped too.
     let empty = dir.path().join("empty.trunkdb");
     drop(Database::open(&empty).unwrap());
     crate::storage::rewrite_format_version(&empty, 11);
     drop(Database::open(&empty).unwrap());
-    assert_eq!(format_on_disk(&empty), 17);
+    assert_eq!(format_on_disk(&empty), 18);
 }
 
 /// SPEC §95: a file of a format before 12 that holds a document that
@@ -1871,7 +1871,7 @@ fn opening_a_format_12_file_keys_the_binary_its_indexes_lack() {
     let reads = records_read(|| opened = Some(Database::open(&path).unwrap()));
     assert!(reads >= 601, "every document checked, and read to rebuild");
     let db = opened.unwrap();
-    assert_eq!(db.file_info().unwrap().format_version, 17);
+    assert_eq!(db.file_info().unwrap().format_version, 18);
     assert!(db.check().unwrap().is_ok());
     let files = db.collection::<Document>("files");
     assert_eq!(
@@ -1903,7 +1903,7 @@ fn opening_a_format_12_file_keys_the_binary_its_indexes_lack() {
     drop(db);
     assert_eq!(format_on_disk(&plain), 12);
     let db = Database::open(&plain).unwrap();
-    assert_eq!(db.file_info().unwrap().format_version, 17);
+    assert_eq!(db.file_info().unwrap().format_version, 18);
 }
 
 /// Binary never collided in a unique index before format 13 (SPEC

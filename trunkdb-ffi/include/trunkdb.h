@@ -214,8 +214,10 @@ int32_t trunkdb_import(const trunkdb_db *db,
                        char **summary);
 
 // Makes an index on `fields` unless there is one; `created` says
-// whether this call made it. `options`, JSON or null: `unique`,
-// `sparse`.
+// whether this call made it. `fields` is a field's name, or a JSON array
+// of them; a field without its case, or its case and accents, is
+// `{"nocase": name}` or `{"noaccent": name}`. `options`, JSON or null:
+// `unique`, `sparse`.
 int32_t trunkdb_index_ensure(const trunkdb_db *db,
                              const char *collection,
                              const char *fields,

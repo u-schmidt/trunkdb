@@ -30,6 +30,14 @@ with trunkdb.open("app.trunkdb") as db:
             ...
 ```
 
+An index on text without its case or accents, which `nocase(email) =
+:e` and `order by noaccent(name)` read:
+
+```python
+users.ensure_index(trunkdb.nocase("email"), unique=True)
+users.ensure_index(["team", trunkdb.noaccent("name")])
+```
+
 ## Installing
 
 Not on PyPI. Either:

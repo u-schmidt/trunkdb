@@ -21,6 +21,7 @@ use crate::document::{
     DocId, Document, ID_FIELD, decode_stored, decode_value, encodes_object, is_object_tag,
     skip_value, take_count, take_key, with_id,
 };
+use crate::fold::Field;
 use crate::index::key;
 use crate::map::Map;
 use crate::names::FieldNames;
@@ -405,11 +406,11 @@ impl Answer {
     /// For entries of an index on `fields` (none: the primary index),
     /// whose entries decide the read's filter — `None` unless the index
     /// holds every selected path, exactly as written (`o.p`, not `o` or
-    /// `o.p.q`, §100.1). Never a multikey index: its entries decide
+    /// `o.p.q`, §100.1), and not in a fold (§215.3). Never a multikey index: its entries decide
     /// nothing (`Covering`), and a selected path has no `[*]`.
-    pub fn new(selection: &Selection, fields: &[String]) -> Option<Self> {
+    pub fn new(selection: &Selection, fields: &[Field]) -> Option<Self> {
         let from = (selection.leaves()?.iter())
-            .map(|leaf| fields.iter().position(|field| field == leaf))
+            .map(|leaf| fields.iter().position(|field| *field == *leaf))
             .collect::<Option<Vec<usize>>>()?;
         Some(Answer {
             selection: selection.clone(),

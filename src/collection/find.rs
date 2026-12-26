@@ -309,9 +309,12 @@ impl<'a> Scope<'a> {
         // One range of an index with one key per document holds each once;
         // several ranges, or a multikey index, may hold one several times;
         // so may ids beside a range.
-        let multikey = ranges
-            .first()
-            .is_some_and(|r| r.index.fields.iter().any(|f| crate::query::is_multi(f)));
+        let multikey = ranges.first().is_some_and(|r| {
+            r.index
+                .fields
+                .iter()
+                .any(|f| crate::query::is_multi(&f.path))
+        });
         let once = ranges.len() == 1 && !multikey && ids.is_empty();
         let mut seen = std::collections::HashSet::new();
         // The ids an OR's branches name first, looked up as `ById` looks

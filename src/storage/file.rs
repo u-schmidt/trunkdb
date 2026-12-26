@@ -51,8 +51,12 @@ const MAGIC: &[u8; 8] = b"TRUNKDB1";
 /// — and wouldn't keep the count of, if it could; 17 = whoever opens the
 /// file goes by the lock files beside it (SPEC §185.6), which a build
 /// before it doesn't know: no page changes, the number keeps those
-/// builds out.
-pub(crate) const FORMAT_VERSION: u32 = 17;
+/// builds out; 18 = indexes on a field in a fold (SPEC §215.5), a catalog
+/// cell a build before it can't decode, and an index it couldn't keep.
+pub(crate) const FORMAT_VERSION: u32 = 18;
+/// The first format whose readers and writers go by the lock files beside
+/// the file (SPEC §185.6).
+pub(crate) const LOCK_FILES_FORMAT: u32 = 17;
 /// Older formats this build opens as they are, because such a file *is*
 /// a valid `FORMAT_VERSION` file — one that uses none of what came since
 /// (for 4: unique indexes; for 8: a document's `_id` stored in it too,
@@ -64,14 +68,15 @@ pub(crate) const FORMAT_VERSION: u32 = 17;
 /// leaves, which reads decode, §171; for 14: no date or time of day,
 /// §173; for 15: no index that counts what it leaves out, which reads
 /// take as not knowing, §181; for 16: no lock files, which a writer's
-/// open makes before it stamps 17, §185.6).
+/// open makes before it stamps the file, §185.6; for 17: no index on a
+/// field in a fold, §215.5).
 /// Every header write stamps
 /// `FORMAT_VERSION`, and the first page written in a batch writes the
 /// header too if it's older (SPEC §59) — so a file that uses something
 /// newer always says so, and an older build refuses it instead of
 /// misreading it (SPEC §33.4). 4 and 5 aren't: every page of theirs lacks
 /// the checksum (6), and uses the bytes where it now goes.
-const COMPATIBLE_OLDER_FORMATS: [u32; 11] = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const COMPATIBLE_OLDER_FORMATS: [u32; 12] = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 /// The oldest format an open reads, for `FormatError::Older`.
 const OLDEST_READABLE_FORMAT: u32 = COMPATIBLE_OLDER_FORMATS[0];
 pub(crate) const HEADER_PAGE: PageId = 0;

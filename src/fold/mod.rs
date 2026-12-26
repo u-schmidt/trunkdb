@@ -26,6 +26,13 @@ pub enum Fold {
 }
 
 impl Fold {
+    const ALL: [Fold; 2] = [Fold::Case, Fold::Accent];
+
+    /// The fold `name` names, `None` if none is called that.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Fold::ALL.into_iter().find(|fold| fold.name() == name)
+    }
+
     /// Its name, as a filter's text has it: `nocase`, `noaccent`.
     pub fn name(self) -> &'static str {
         match self {
@@ -64,6 +71,20 @@ impl Fold {
         } else if !(is_mark(c) && out.chars().next_back().is_some_and(is_latin)) {
             out.push(c);
         }
+    }
+
+    /// Its number in an index's catalog cell (SPEC §215.5), which files
+    /// keep: never changed, nor given to another fold. 0 is none.
+    pub(crate) fn number(self) -> u8 {
+        match self {
+            Fold::Case => 1,
+            Fold::Accent => 2,
+        }
+    }
+
+    /// The fold of a `number`; `None` for one no fold has.
+    pub(crate) fn numbered(number: u8) -> Option<Self> {
+        Fold::ALL.into_iter().find(|fold| fold.number() == number)
     }
 
     /// `value` as a comparison or a sort with this fold sees it: a string
@@ -142,6 +163,69 @@ impl Field {
     /// The fold around it.
     pub fn fold(&self) -> Option<Fold> {
         self.fold
+    }
+}
+
+/// As an index's name has it: `name`, `nocase(name)`.
+impl std::fmt::Display for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.fold {
+            None => f.write_str(&self.path),
+            Some(fold) => write!(f, "{}({})", fold.name(), self.path),
+        }
+    }
+}
+
+/// A path alone is the field without a fold, so `nocase(name)` isn't
+/// equal to `"name"`: whoever looks for the value itself never takes the
+/// folded one for it (SPEC §215.3).
+impl PartialEq<str> for Field {
+    fn eq(&self, path: &str) -> bool {
+        self.fold.is_none() && self.path == path
+    }
+}
+
+impl PartialEq<&str> for Field {
+    fn eq(&self, path: &&str) -> bool {
+        *self == **path
+    }
+}
+
+impl PartialEq<String> for Field {
+    fn eq(&self, path: &String) -> bool {
+        *self == **path
+    }
+}
+
+/// A `Field` borrowed: what a condition or a sort key asks of an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FieldRef<'a> {
+    pub path: &'a str,
+    pub fold: Option<Fold>,
+}
+
+impl PartialEq<FieldRef<'_>> for Field {
+    fn eq(&self, other: &FieldRef<'_>) -> bool {
+        self.fold == other.fold && self.path == other.path
+    }
+}
+
+/// `value` in `fold`, or itself without one.
+pub(crate) fn in_fold(fold: Option<Fold>, value: &Document) -> Cow<'_, Document> {
+    match fold {
+        Some(fold) => fold.value(value),
+        None => Cow::Borrowed(value),
+    }
+}
+
+/// Several fields as an index names them: one alone, more in parentheses.
+pub(crate) fn names(fields: &[Field]) -> String {
+    match fields {
+        [one] => one.to_string(),
+        many => {
+            let many: Vec<String> = many.iter().map(Field::to_string).collect();
+            format!("({})", many.join(", "))
+        }
     }
 }
 

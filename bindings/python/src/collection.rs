@@ -5,7 +5,7 @@ use crate::convert::{self, PyDocId};
 use crate::database::{Cursor, PyDatabase, Snapshot, Upserted, quoted, run};
 use crate::text;
 use db::query::{Aggregate, Filter};
-use db::{DocId, Document, IndexInfo};
+use db::{DocId, Document, Field, IndexInfo};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
@@ -169,18 +169,41 @@ fn indexes<'py>(py: Python<'py>, reader: Reader) -> PyResult<Bound<'py, PyList>>
     convert::documents_out(py, &docs)
 }
 
-/// An index's fields: a name, or a list of names.
-fn index_fields(fields: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
-    if let Ok(name) = fields.cast::<PyString>() {
-        return Ok(vec![name.to_str()?.to_string()]);
+/// An index's fields: a name, `nocase(name)` or `noaccent(name)`, which
+/// are a dict of one entry (SPEC §215.6), or a list of them.
+fn index_fields(fields: &Bound<'_, PyAny>) -> PyResult<Vec<Field>> {
+    if let Some(field) = index_field(fields)? {
+        return Ok(vec![field]);
     }
-    // A str was taken above, so this is a list of names, not letters.
-    if let Ok(names) = fields.extract::<Vec<String>>() {
-        return Ok(names);
+    let wrong = || {
+        PyTypeError::new_err(
+            "an index's fields are a name, trunkdb.nocase(name) or trunkdb.noaccent(name), or a \
+             list of them, like [\"team\", \"email\"]",
+        )
+    };
+    // A str was taken above, so this is a list of fields, not letters.
+    let list = fields
+        .extract::<Vec<Bound<'_, PyAny>>>()
+        .map_err(|_| wrong())?;
+    (list.iter())
+        .map(|field| index_field(field)?.ok_or_else(wrong))
+        .collect()
+}
+
+/// One field of an index; `None` for what isn't one.
+fn index_field(field: &Bound<'_, PyAny>) -> PyResult<Option<Field>> {
+    if let Ok(name) = field.cast::<PyString>() {
+        return Ok(Some(name.to_str()?.into()));
     }
-    Err(PyTypeError::new_err(
-        "an index's fields are a name, or a list of names, like [\"team\", \"email\"]",
-    ))
+    let Ok(fold) = field.extract::<std::collections::HashMap<String, String>>() else {
+        return Ok(None);
+    };
+    let mut entries = fold.into_iter();
+    Ok(match (entries.next(), entries.next()) {
+        (Some((fold, name)), None) if fold == "nocase" => Some(db::nocase(name)),
+        (Some((fold, name)), None) if fold == "noaccent" => Some(db::noaccent(name)),
+        _ => None,
+    })
 }
 
 /// A collection of a database, to read and write: from
@@ -434,8 +457,9 @@ impl Collection {
         ))
     }
 
-    /// Makes an index on `fields`, a name or a list of names, unless there
-    /// is one; whether this call made it.
+    /// Makes an index on `fields`, a name, `trunkdb.nocase(name)` or
+    /// `trunkdb.noaccent(name)`, or a list of them, unless there is one;
+    /// whether this call made it.
     #[pyo3(signature = (fields, *, unique = false, sparse = false))]
     fn ensure_index(
         &self,

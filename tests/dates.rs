@@ -158,7 +158,7 @@ fn dates_and_times_are_stored_indexed_and_read_back() {
     let mut export = Vec::new();
     db.export(&mut export).unwrap();
     let text = String::from_utf8(export).unwrap();
-    assert!(text.starts_with("{\"$trunkdb_export\":4}\n"), "{text}");
+    assert!(text.starts_with("{\"$trunkdb_export\":5}\n"), "{text}");
     assert!(text.contains(r#""day":{"$date":"2026-10-25"}"#), "{text}");
     assert!(text.contains(r#""starts":{"$time":"06:00:00"}"#), "{text}");
     let copy = Database::open(dir.path().join("copy.trunkdb")).unwrap();
