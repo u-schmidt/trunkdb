@@ -310,8 +310,15 @@ fn a_look_without_a_commit_reads_nothing() {
         live.recv_timeout(WAIT),
         Some(Ok(Live::Entered { .. }))
     ));
-    std::thread::sleep(Duration::from_millis(50));
+    // Read when it was made, and once more by the first look, which has no
+    // look before it to compare with; that one may be late on a busy
+    // machine.
+    let deadline = Instant::now() + WAIT;
+    while read.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let before = read.load(Ordering::Relaxed);
+    assert_eq!(before, 2, "made, and the first look");
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
         read.load(Ordering::Relaxed),
